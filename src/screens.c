@@ -3,9 +3,12 @@
  *   screens program [args] [+ program [args]]...
  *
  * Starts the programs and serves screens to any program that opens one (libscreen,
- * <libscreen/screen.h>): full-size pixel buffers in the program's memory,
- * which screens only reads. The one in front is copied to the display as its
- * program reports what changed, and gets the keys, as messages from screens'
+ * <libscreen/screen.h>): pixel buffers in the program's memory, which screens
+ * only reads, as large as the display or of a size of their own. The one in
+ * front is copied to the display as its program reports what changed,
+ * scaled to it: its aspect kept, centred between black bands, by a whole
+ * factor when it fits twice or more, otherwise by what fills the display
+ * (nearest neighbour), and gets the keys, as messages from screens'
  * memory on the screen's port. So neither side writes into the other's
  * memory, and either may end, crashed or not. Meta+M (Command or the Windows key) brings the next screen
  * to front; a newly opened screen comes to front by itself.
@@ -43,6 +46,8 @@ struct screen {
     unsigned width, height;
     unsigned pitch;         /* bytes a row */
     const unsigned *pixels; /* the program's memory: only read */
+    /* Where it shows on the display, scaled (fit()): the rest is bands. */
+    int view_x, view_y, view_width, view_height;
     char title[SCREEN_TITLE_MAX];
     /* Events not sent yet, oldest first; more are dropped and counted. */
     struct input_event pending[SCREEN_PENDING];
@@ -114,9 +119,48 @@ static const char pointer_shape[POINTER_HEIGHT][POINTER_WIDTH + 1] = {
 
 /* --- The display --------------------------------------------------------------- */
 
-/* Copy a rectangle of the front screen to the display, clipped to it, as
- * it is: over the pointer too. */
-static void copy_screen(int x, int y, int width, int height) {
+/* Where a screen shows on the display: scaled by the largest whole factor
+ * when that is 2 or more, otherwise to fill the display's width or height
+ * (larger or smaller), its aspect kept; centred. */
+static void fit(struct screen *screen) {
+    unsigned long w = screen->width, h = screen->height;
+    unsigned long dw = display.width, dh = display.height;
+    unsigned long k = dw / w < dh / h ? dw / w : dh / h;
+    if (k >= 2) {
+        w *= k;
+        h *= k;
+    } else if (w * dh <= h * dw) {  /* as tall as the display */
+        w = (w * dh + h / 2) / h;
+        h = dh;
+    } else {                        /* as wide */
+        h = (h * dw + w / 2) / w;
+        w = dw;
+    }
+    screen->view_width = w > 0 ? (int)w : 1;
+    screen->view_height = h > 0 ? (int)h : 1;
+    screen->view_x = ((int)dw - screen->view_width) / 2;
+    screen->view_y = ((int)dh - screen->view_height) / 2;
+}
+
+/* Whether the screen shows pixel for pixel. */
+static int unscaled(const struct screen *screen) {
+    return screen->view_width == (int)screen->width && screen->view_height == (int)screen->height;
+}
+
+/* The screen's column for each column of its view, for the front screen. */
+static unsigned columns[SCREEN_MAX_WIDTH];
+static const struct screen *columns_for;
+
+static void map_columns(const struct screen *screen) {
+    for (int i = 0; i < screen->view_width && i < SCREEN_MAX_WIDTH; i++) {
+        columns[i] = (unsigned)((unsigned long)i * screen->width / (unsigned long)screen->view_width);
+    }
+    columns_for = screen;
+}
+
+/* Show a rectangle of the display, clipped to it: the front screen where
+ * its view is, scaled, black on the bands. Over the pointer too. */
+static void show(int x, int y, int width, int height) {
     if (front == NULL || !holding) {
         return;
     }
@@ -128,21 +172,95 @@ static void copy_screen(int x, int y, int width, int height) {
         height += y;
         y = 0;
     }
-    if (width > (int)front->width - x) {
-        width = (int)front->width - x;
+    if (width > (int)display.width - x) {
+        width = (int)display.width - x;
     }
-    if (height > (int)front->height - y) {
-        height = (int)front->height - y;
+    if (height > (int)display.height - y) {
+        height = (int)display.height - y;
     }
     if (width <= 0 || height <= 0) {
         return;
     }
-    for (int row = y; row < y + height; row++) {
-        const unsigned *from = (const unsigned *)((const char *)front->pixels +
-                                                  (unsigned long)row * front->pitch) + x;
-        unsigned *to = (unsigned *)((char *)display.addr + (unsigned long)row * display.pitch) + x;
-        memcpy(to, from, (size_t)width * 4);
+    const struct screen *s = front;
+    if (columns_for != s) {
+        map_columns(s);
     }
+    int left = x > s->view_x ? x : s->view_x;  /* the part of each row on the view */
+    int right = x + width < s->view_x + s->view_width ? x + width : s->view_x + s->view_width;
+    for (int row = y; row < y + height; row++) {
+        unsigned *to = (unsigned *)((char *)display.addr + (unsigned long)row * display.pitch);
+        int on_view = row >= s->view_y && row < s->view_y + s->view_height && left < right;
+        int col = x;
+        if (on_view) {
+            unsigned long from_row =
+                (unsigned long)(row - s->view_y) * s->height / (unsigned long)s->view_height;
+            const unsigned *from =
+                (const unsigned *)((const char *)s->pixels + from_row * s->pitch);
+            for (; col < left; col++) {
+                to[col] = BLACK;
+            }
+            if (unscaled(s)) {
+                memcpy(to + left, from + (left - s->view_x), (size_t)(right - left) * 4);
+            } else {
+                const unsigned *map = columns + (left - s->view_x);
+                for (int c = left; c < right; c++) {
+                    to[c] = from[*map++];
+                }
+            }
+            col = right;
+        }
+        for (; col < x + width; col++) {
+            to[col] = BLACK;
+        }
+    }
+}
+
+/* The display's rectangle a rectangle of the front screen shows on: the
+ * display's columns whose screen column, rounded down, is in it. */
+static void view_of(const struct screen *s, int x, int y, int width, int height, int *vx,
+                    int *vy, int *vw, int *vh) {
+    if (x < 0) {
+        width += x;
+        x = 0;
+    }
+    if (y < 0) {
+        height += y;
+        y = 0;
+    }
+    if (width > (int)s->width - x) {
+        width = (int)s->width - x;
+    }
+    if (height > (int)s->height - y) {
+        height = (int)s->height - y;
+    }
+    if (width <= 0 || height <= 0) {
+        *vw = *vh = 0;
+        return;
+    }
+    unsigned long w = s->width, h = s->height;
+    unsigned long left = ((unsigned long)x * s->view_width + w - 1) / w;
+    unsigned long right = ((unsigned long)(x + width) * s->view_width + w - 1) / w;
+    unsigned long top = ((unsigned long)y * s->view_height + h - 1) / h;
+    unsigned long bottom = ((unsigned long)(y + height) * s->view_height + h - 1) / h;
+    *vx = s->view_x + (int)left;
+    *vy = s->view_y + (int)top;
+    *vw = (int)(right - left);
+    *vh = (int)(bottom - top);
+}
+
+/* A point of the display on the screen: its pixel there, or the nearest
+ * one at its edge when the point is on a band. */
+static void on_screen(const struct screen *s, int x, int y, int *sx, int *sy) {
+    long cx = ((long)x - s->view_x) * (long)s->width / s->view_width;
+    long cy = ((long)y - s->view_y) * (long)s->height / s->view_height;
+    if (x < s->view_x) {
+        cx = 0;
+    }
+    if (y < s->view_y) {
+        cy = 0;
+    }
+    *sx = cx >= (long)s->width ? (int)s->width - 1 : (int)cx;
+    *sy = cy >= (long)s->height ? (int)s->height - 1 : (int)cy;
 }
 
 static void clear_display(void) {
@@ -179,16 +297,21 @@ static void draw_pointer(void) {
 static void erase_pointer(void) {
     if (pointer_drawn) {
         pointer_drawn = 0;
-        copy_screen(drawn_x, drawn_y, POINTER_WIDTH, POINTER_HEIGHT);
+        show(drawn_x, drawn_y, POINTER_WIDTH, POINTER_HEIGHT);
     }
 }
 
-/* Copy a rectangle of the front screen to the display, the pointer kept
- * over it. */
+/* Copy a rectangle of the front screen to the display, scaled, the
+ * pointer kept over it. */
 static void copy_rect(int x, int y, int width, int height) {
-    copy_screen(x, y, width, height);
-    if (pointer_drawn && x < drawn_x + POINTER_WIDTH && drawn_x < x + width &&
-        y < drawn_y + POINTER_HEIGHT && drawn_y < y + height) {
+    int vx, vy, vw, vh;
+    view_of(front, x, y, width, height, &vx, &vy, &vw, &vh);
+    if (vw <= 0 || vh <= 0) {
+        return;
+    }
+    show(vx, vy, vw, vh);
+    if (pointer_drawn && vx < drawn_x + POINTER_WIDTH && drawn_x < vx + vw &&
+        vy < drawn_y + POINTER_HEIGHT && drawn_y < vy + vh) {
         draw_pointer();
     }
 }
@@ -201,11 +324,16 @@ static void pointer_init(void) {
     pointer_buttons = 0;
 }
 
+/* Show all of the front screen, its bands and the pointer. */
+static void show_front(void) {
+    show(0, 0, (int)display.width, (int)display.height);
+    draw_pointer();
+}
+
 static void to_front(struct screen *screen) {
     front = screen;
     if (holding) {
-        copy_screen(0, 0, (int)screen->width, (int)screen->height);
-        draw_pointer();
+        show_front();
         input_focus(screen->owner);
     }
     printf("screens: screen %d in front (%s)\n", screen->id, screen->title);
@@ -257,12 +385,19 @@ static void unwatch(int owner) {
     sig_on_end(owner, -1);
 }
 
+/* Whether a request's pixels make a screen: a size in range, and rows
+ * as long as its width. */
+static int pixels_ok(const struct screen_request *request) {
+    return request->pixels != NULL && request->width >= SCREEN_MIN_SIZE &&
+           request->width <= SCREEN_MAX_WIDTH && request->height >= SCREEN_MIN_SIZE &&
+           request->height <= SCREEN_MAX_HEIGHT &&
+           request->pitch >= (unsigned)request->width * 4 && request->pitch % 4 == 0;
+}
+
 static struct screen *open_screen(int owner, const struct screen_request *request) {
     /* Watch its program, which may have ended since it asked. */
-    if (screen_count == MAX_SCREENS || lent_to != 0 || request->pixels == NULL ||
-        request->width != (int)display.width || request->height != (int)display.height ||
-        request->pitch < display.width * 4 || request->port <= 0 ||
-        sig_on_end(owner, end_bit) != 0) {
+    if (screen_count == MAX_SCREENS || lent_to != 0 || !pixels_ok(request) ||
+        request->port <= 0 || sig_on_end(owner, end_bit) != 0) {
         return NULL;
     }
     if (!holding && hold(1) != 0) {
@@ -281,15 +416,39 @@ static struct screen *open_screen(int owner, const struct screen_request *reques
     screen->id = next_id++;
     screen->owner = owner;
     screen->port = request->port;
-    screen->width = display.width;
-    screen->height = display.height;
+    screen->width = (unsigned)request->width;
+    screen->height = (unsigned)request->height;
     screen->pitch = request->pitch;
     screen->pixels = request->pixels;
+    fit(screen);
     snprintf(screen->title, sizeof(screen->title), "%s", request->title != NULL ? request->title : "");
     screens[screen_count++] = screen;
-    printf("screens: screen %d open for %s (pid %d)\n", screen->id, screen->title, owner);
+    printf("screens: screen %d open for %s (pid %d), %ux%u\n", screen->id, screen->title, owner,
+           screen->width, screen->height);
     to_front(screen);
     return screen;
+}
+
+/* The screen's new pixels and size, from its program. The old ones are no
+ * longer read once this returns. */
+static int resize_screen(struct screen *screen, const struct screen_request *request) {
+    if (!pixels_ok(request)) {
+        return -1;
+    }
+    screen->width = (unsigned)request->width;
+    screen->height = (unsigned)request->height;
+    screen->pitch = request->pitch;
+    screen->pixels = request->pixels;
+    fit(screen);
+    if (columns_for == screen) {
+        columns_for = NULL;
+    }
+    printf("screens: screen %d (%s) is %ux%u\n", screen->id, screen->title, screen->width,
+           screen->height);
+    if (screen == front && holding) {
+        show_front();
+    }
+    return 0;
 }
 
 static void close_screen(struct screen *screen, const char *why) {
@@ -312,6 +471,9 @@ static void close_screen(struct screen *screen, const char *why) {
         to_front(screens[i < screen_count ? i : 0]);
     }
     unwatch(screen->owner);
+    if (columns_for == screen) {
+        columns_for = NULL;
+    }
     if (screen->out != NULL) {
         screen->out->screen = NULL;  /* it comes back later, to an empty pool slot */
     }
@@ -415,6 +577,9 @@ static void serve(struct screen_request *request, int sender) {
             to_front(screen);
         }
         request->result = 0;
+        break;
+    case SCREEN_RESIZE:
+        request->result = resize_screen(screen, request);
         break;
     case SCREEN_CLOSE:
         close_screen(screen, "closed by its program");
@@ -547,11 +712,13 @@ static void mouse(const struct input_event *event) {
     }
     pointer_buttons = event->buttons;
     if (front != NULL) {
-        struct input_event on_screen = *event;
-        on_screen.flags &= (unsigned char)~INPUT_FLAG_ABSOLUTE;
-        on_screen.x = (short)x;
-        on_screen.y = (short)y;
-        deliver(front, &on_screen, moved && !clicked && event->wheel == 0);
+        struct input_event there = *event;
+        int sx, sy;
+        on_screen(front, x, y, &sx, &sy);
+        there.flags &= (unsigned char)~INPUT_FLAG_ABSOLUTE;
+        there.x = (short)sx;
+        there.y = (short)sy;
+        deliver(front, &there, moved && !clicked && event->wheel == 0);
     }
 }
 
