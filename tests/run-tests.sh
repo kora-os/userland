@@ -84,6 +84,7 @@ run_test screens user/libscreen/screen.c
 run_test console user/libscreen/console.c user/libscreen/screen.c user/libconsole/term.c \
     user/libconsole/term_render.c user/libconsole/font.c user/libconsole/edit.c user/libconsole/keys.c
 run_test cp
+run_test edid user/libscreen/edid.c
 
 if [ "$failed" -ne 0 ]; then
     echo "user tests: FAILED"
