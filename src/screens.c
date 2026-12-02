@@ -11,7 +11,10 @@
  * (nearest neighbour), and gets the keys, as messages from screens'
  * memory on the screen's port. So neither side writes into the other's
  * memory, and either may end, crashed or not. Meta+M (Command or the Windows key) brings the next screen
- * to front; a newly opened screen comes to front by itself.
+ * to front; a newly opened screen comes to front by itself. A screen's keys
+ * may go to another screen's program instead (SCREEN_KEYS), as KoraCLI's
+ * canvas sends them to KoraCLI's console, and a key may then bring that
+ * screen to front.
  *
  * screens keeps the mouse pointer: it draws it over the front screen, hides
  * it while keys are typed and shows it again when the mouse moves or a
@@ -55,6 +58,10 @@ struct screen {
     unsigned lost;
     int last_moved;         /* pending[head - 1] is a move alone: the next one replaces it */
     struct batch *out;      /* the message the program has, or NULL */
+    /* SCREEN_KEYS: the screen whose program gets this one's keys, or NULL
+     * for its own; with keys_front, a key pressed brings that one to front. */
+    struct screen *keys_to;
+    int keys_front;
 };
 
 /* A message of events. It stays the manager's until the program replies (or
@@ -456,6 +463,7 @@ static void close_screen(struct screen *screen, const char *why) {
     if (i < 0) {
         return;
     }
+    struct screen *keys_to = screen->keys_to;
     for (int j = i; j < screen_count - 1; j++) {
         screens[j] = screens[j + 1];
     }
@@ -467,8 +475,15 @@ static void close_screen(struct screen *screen, const char *why) {
             hold(0);
         }
     } else if (screen == front) {
-        /* The next one opened after it, or the first. */
-        to_front(screens[i < screen_count ? i : 0]);
+        /* The screen its keys went to, else the next one opened after it,
+         * or the first. */
+        to_front(keys_to != NULL ? keys_to : screens[i < screen_count ? i : 0]);
+    }
+    for (int j = 0; j < screen_count; j++) {
+        if (screens[j]->keys_to == screen) {
+            screens[j]->keys_to = NULL;  /* their keys are their own again */
+            screens[j]->keys_front = 0;
+        }
     }
     unwatch(screen->owner);
     if (columns_for == screen) {
@@ -581,6 +596,18 @@ static void serve(struct screen_request *request, int sender) {
     case SCREEN_RESIZE:
         request->result = resize_screen(screen, request);
         break;
+    case SCREEN_KEYS: {
+        struct screen *to = NULL;
+        for (int i = 0; i < screen_count && request->id != 0; i++) {
+            to = screens[i]->id == request->id ? screens[i] : to;
+        }
+        if (request->id == 0 || (to != NULL && to != screen)) {
+            screen->keys_to = to;
+            screen->keys_front = to != NULL && (request->flags & SCREEN_KEYS_FRONT) != 0;
+            request->result = 0;
+        }
+        break;
+    }
     case SCREEN_CLOSE:
         close_screen(screen, "closed by its program");
         request->result = 0;
@@ -731,15 +758,24 @@ static void typed(const struct input_event *event) {
     }
 }
 
+/* A key goes to the front screen's program, or to the program of the
+ * screen it sends its keys to (SCREEN_KEYS), which a key pressed brings to
+ * front first when asked: not a key's release, nor a modifier alone. */
 static void route(const struct input_event *event) {
     if (event->type == INPUT_EVENT_MOUSE) {
         mouse(event);
         return;
     }
     typed(event);
-    if (!hotkey(event) && front != NULL) {
-        deliver(front, event, 0);
+    if (hotkey(event) || front == NULL) {
+        return;
     }
+    struct screen *to = front->keys_to != NULL ? front->keys_to : front;
+    if (to != front && front->keys_front && event->type == INPUT_EVENT_KEY_DOWN &&
+        (event->keycode < KEY_LEFT_CTRL || event->keycode > KEY_RIGHT_GUI)) {
+        to_front(to);
+    }
+    deliver(to, event, 0);
 }
 
 /* --- The programs -------------------------------------------------------------- */
