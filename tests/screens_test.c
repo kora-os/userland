@@ -7,7 +7,8 @@
 // full queue), messages back after their screen closed or their program
 // ended, screens closed by their programs or by their ends, lending, the
 // pointer (drawn over the front screen, hidden while typing, moves merged,
-// mouse events in the screen's pixels), and how it starts its programs.
+// mouse events in the screen's pixels), screens of their own sizes scaled to
+// the display, and how it starts its programs.
 
 #include "test.h"
 
@@ -188,18 +189,27 @@ static void test_open_and_damage(void) {
           input_held_bit == -1 && !watched[10], "no screen without the display");
     refuse_display = 0;
     CHECK(!fb_held && input_held_bit == -1, "nothing is held before the first screen");
-    struct screen_request bad_open = {.op = SCREEN_OPEN, .pixels = pixel_sets[0], .width = WIDTH - 1,
-                                      .height = HEIGHT, .pitch = WIDTH * 4, .port = EVENT_PORT(10)};
+    struct screen_request bad_open = {.op = SCREEN_OPEN, .pixels = pixel_sets[0],
+                                      .width = SCREEN_MIN_SIZE - 1, .height = HEIGHT,
+                                      .pitch = WIDTH * 4, .port = EVENT_PORT(10)};
     serve(&bad_open, 10);
+    struct screen_request short_rows = {.op = SCREEN_OPEN, .pixels = pixel_sets[0], .width = WIDTH,
+                                        .height = HEIGHT, .pitch = WIDTH * 4 - 4,
+                                        .port = EVENT_PORT(10)};
+    serve(&short_rows, 10);
+    struct screen_request too_tall = {.op = SCREEN_OPEN, .pixels = pixel_sets[0], .width = WIDTH,
+                                      .height = SCREEN_MAX_HEIGHT + 1, .pitch = WIDTH * 4,
+                                      .port = EVENT_PORT(10)};
+    serve(&too_tall, 10);
     struct screen_request no_pixels = {.op = SCREEN_OPEN, .width = WIDTH, .height = HEIGHT,
                                        .pitch = WIDTH * 4, .port = EVENT_PORT(10)};
     serve(&no_pixels, 10);
     struct screen_request no_port = {.op = SCREEN_OPEN, .pixels = pixel_sets[0], .width = WIDTH,
                                      .height = HEIGHT, .pitch = WIDTH * 4};
     serve(&no_port, 10);
-    CHECK(bad_open.result == -1 && no_pixels.result == -1 && no_port.result == -1 &&
-              screen_count == 0 && !fb_held,
-          "a screen needs pixels as large as the display, and a port");
+    CHECK(bad_open.result == -1 && short_rows.result == -1 && too_tall.result == -1 &&
+              no_pixels.result == -1 && no_port.result == -1 && screen_count == 0 && !fb_held,
+          "a screen needs pixels of a size in range, rows as long as its width, and a port");
 
     struct screen *a = open_for(10, "first");
     CHECK(fb_held && input_held_bit == input_bit, "the first screen takes the display and keys");
@@ -651,6 +661,144 @@ static void test_pointer(void) {
     CHECK(screen_count == 0 && !fb_held, "closed");
 }
 
+// Screens of their own sizes, scaled to the display: the pixels of a
+// pattern where every screen pixel differs, the bands, damage, resizing,
+// and the mouse in the screen's pixels.
+static unsigned big_pixels[128 * 48];
+
+static void pattern(unsigned *pixels, int width, int height) {
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            pixels[y * width + x] = 0x01000000u | (unsigned)(y << 12) | (unsigned)x;
+        }
+    }
+}
+
+// The display holds the front screen scaled into its view, the rest black,
+// the padding untouched: each display pixel the screen's at its position
+// in the view, rounded down.
+static int display_scaled(const struct screen *s, int vx, int vy, int vw, int vh) {
+    for (int y = 0; y < HEIGHT; y++) {
+        for (int x = 0; x < STRIDE; x++) {
+            unsigned want = UNTOUCHED;
+            if (x < WIDTH) {
+                int in = x >= vx && x < vx + vw && y >= vy && y < vy + vh;
+                want = in ? s->pixels[(y - vy) * (int)s->height / vh * (int)(s->pitch / 4) +
+                                      (x - vx) * (int)s->width / vw]
+                          : BLACK;
+            }
+            if (shown(x, y) != want) {
+                test_printf("at %d,%d: %08x, not %08x\n", x, y, shown(x, y), want);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static struct screen_request resize_to(struct screen *screen, int sender, unsigned *pixels,
+                                       int width, int height) {
+    struct screen_request request = {.op = SCREEN_RESIZE, .screen = screen, .pixels = pixels,
+                                     .width = width, .height = height,
+                                     .pitch = (unsigned)width * 4};
+    serve(&request, sender);
+    return request;
+}
+
+static void test_sizes(void) {
+    reset_display();
+    pointer_init();
+    unsigned *small = pixel_sets[pixel_sets_used++ % MAX_PIXEL_SETS];
+    pattern(small, 16, 12);
+    struct screen_request open = {.op = SCREEN_OPEN, .title = "small", .pixels = small,
+                                  .width = 16, .height = 12, .pitch = 16 * 4,
+                                  .port = EVENT_PORT(60)};
+    serve(&open, 60);
+    struct screen *a = open.screen;
+    CHECK(open.result == 0 && a->width == 16 && a->height == 12 && a->view_x == 0 &&
+              a->view_y == 0 && a->view_width == WIDTH && a->view_height == HEIGHT,
+          "a 16x12 screen fills the 64x48 display four times over");
+    CHECK(display_scaled(a, 0, 0, WIDTH, HEIGHT) && shown(3, 3) == small[0] &&
+              shown(4, 0) == small[1] && shown(63, 47) == small[11 * 16 + 15],
+          "each of its pixels a 4x4 block");
+
+    unsigned *wide = pixel_sets[pixel_sets_used++ % MAX_PIXEL_SETS];
+    pattern(wide, 20, 10);
+    struct screen_request r = resize_to(a, 60, wide, 20, 10);
+    CHECK(r.result == 0 && a->pixels == wide && a->width == 20 && a->height == 10 &&
+              a->view_x == 2 && a->view_y == 9 && a->view_width == 60 && a->view_height == 30,
+          "resized to 20x10: three times over, centred");
+    CHECK(display_scaled(a, 2, 9, 60, 30) && shown(0, 0) == BLACK && shown(1, 20) == BLACK &&
+              shown(62, 20) == BLACK && shown(30, 8) == BLACK && shown(30, 39) == BLACK &&
+              shown(2, 9) == wide[0],
+          "shown at once, black bands around it");
+
+    for (int i = 0; i < 20 * 10; i++) {
+        wide[i] = BLUE;
+    }
+    damage(a, 60, 1, 1, 2, 2, 0);
+    CHECK(shown(5, 12) == BLUE && shown(10, 17) == BLUE && shown(4, 12) != BLUE &&
+              shown(11, 12) != BLUE && shown(5, 11) != BLUE && shown(5, 18) != BLUE,
+          "damage shows the display's pixels of its rectangle, scaled, and no more");
+    damage(a, 60, -5, -5, 100, 100, 0);
+    CHECK(display_scaled(a, 2, 9, 60, 30), "a rectangle past the screen's edges is clipped");
+
+    struct input_event got[8];
+    pointer_x = pointer_y = 0;
+    struct input_event e = moved_by(32, 24, 0);
+    route(&e);
+    CHECK(received(60, got, 8) == 1 && is_mouse(&got[0], 10, 5, 0, 0),
+          "the pointer's position is in the screen's pixels");
+    e = moved_by(-40, -40, 0);
+    route(&e);
+    CHECK(received(60, got, 8) == 1 && is_mouse(&got[0], 0, 0, 0, 0),
+          "on a band: the nearest edge");
+    e = moved_by(100, 100, 0);
+    route(&e);
+    CHECK(received(60, got, 8) == 1 && is_mouse(&got[0], 19, 9, 0, 0), "the far corner");
+    route(&(struct input_event){.type = INPUT_EVENT_KEY_DOWN, .keycode = KEY_A});
+    received(60, got, 8);
+
+    unsigned *square = pixel_sets[pixel_sets_used++ % MAX_PIXEL_SETS];
+    pattern(square, 40, 40);
+    r = resize_to(a, 60, square, 40, 40);
+    CHECK(r.result == 0 && a->view_x == 8 && a->view_y == 0 && a->view_width == 48 &&
+              a->view_height == 48 && display_scaled(a, 8, 0, 48, 48),
+          "40x40 does not fit twice: scaled to the display's height, 1.2 times");
+    for (int i = 0; i < 40 * 40; i++) {
+        square[i] = RED;
+    }
+    damage(a, 60, 0, 0, 1, 1, 0);
+    CHECK(shown(8, 0) == RED && shown(9, 1) == RED && shown(10, 0) != RED && shown(8, 2) != RED,
+          "a pixel's damage: the display's pixels showing it");
+
+    pattern(big_pixels, 128, 48);
+    r = resize_to(a, 60, big_pixels, 128, 48);
+    CHECK(r.result == 0 && a->view_x == 0 && a->view_y == 12 && a->view_width == 64 &&
+              a->view_height == 24 && display_scaled(a, 0, 12, 64, 24),
+          "a screen larger than the display is scaled down to its width");
+
+    r = resize_to(a, 60, small, SCREEN_MIN_SIZE - 1, 12);
+    struct screen_request other = resize_to(a, 61, small, 16, 12);
+    CHECK(r.result == -1 && other.result == -1 && a->pixels == big_pixels && a->width == 128,
+          "a size out of range, or another program's request, is refused: the screen as it was");
+
+    struct screen *b = open_for(61, "full");
+    fill(b, 0, 0, WIDTH, HEIGHT, RED);
+    damage(b, 61, 0, 0, WIDTH, HEIGHT, 0);
+    r = resize_to(a, 60, small, 16, 12);
+    CHECK(r.result == 0 && display_is(b), "a screen behind is resized out of sight");
+    struct input_event meta_m = key(INPUT_EVENT_KEY_DOWN, KEY_M, INPUT_MOD_LEFT_GUI);
+    route(&meta_m);
+    CHECK(front == a && display_scaled(a, 0, 0, WIDTH, HEIGHT), "Meta+M: at its new size");
+    route(&meta_m);
+    CHECK(front == b && display_is(b), "and back to the one as large as the display");
+
+    ask(SCREEN_CLOSE, a, 60);
+    ask(SCREEN_CLOSE, b, 61);
+    CHECK(screen_count == 0 && !fb_held && columns_for == NULL, "closed");
+}
+
 static void test_programs(void) {
     char *argv[] = {"a", "1", "+", "b", "+", "+", "nosuch", "+", "c", "x", "y", "+"};
     start_programs(12, argv, 7);
@@ -677,5 +825,5 @@ static void teardown(void) {
 }
 
 TEST_MAIN(setup, test_open_and_damage, test_two_screens_and_keys, test_closing, test_lending,
-          test_pointer, test_programs,
+          test_pointer, test_sizes, test_programs,
           teardown)
