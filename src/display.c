@@ -45,7 +45,7 @@ static int show(void) {
     } else {
         puts("display: none");
     }
-    struct con_size size = {0, 0, 0, 0};
+    struct con_size size = {0, 0, 0, 0, 0};
     if (console_size(&size) == 0) {
         show_screen(&size);
     }
@@ -133,7 +133,7 @@ static int resize(const char *arg) {
         fputs("usage: display [edid | WIDTHxHEIGHT | full]\n", stderr);
         return 1;
     }
-    struct con_size size = {0, 0, 0, 0};
+    struct con_size size = {0, 0, 0, 0, 0};
     if (console_size(&size) != 0) {
         fputs("display: this console has no screen to size (run it on KoraCLI's or newcon's)\n",
               stderr);

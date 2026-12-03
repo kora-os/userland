@@ -799,6 +799,91 @@ static void test_sizes(void) {
     CHECK(screen_count == 0 && !fb_held && columns_for == NULL, "closed");
 }
 
+static struct screen_request keys_to(struct screen *screen, int sender, int id, int flags) {
+    struct screen_request r = {.op = SCREEN_KEYS, .screen = screen, .id = id, .flags = flags};
+    serve(&r, sender);
+    return r;
+}
+
+// SCREEN_KEYS: KoraCLI's canvas sends its keys to KoraCLI's console, and at
+// the prompt a key brings the console back to front.
+static void test_keys_to(void) {
+    reset_display();
+    struct screen *con = open_for(70, "koracli");
+    struct screen *canvas = open_for(71, "canvas");
+    CHECK(con != NULL && canvas != NULL && front == canvas, "a console and a canvas in front");
+    CHECK(keys_to(canvas, 71, 99, 0).result == -1 && canvas->keys_to == NULL,
+          "no screen 99: refused");
+    CHECK(keys_to(canvas, 71, canvas->id, 0).result == -1 && canvas->keys_to == NULL,
+          "not to itself");
+    CHECK(keys_to(canvas, 70, con->id, 0).result == -1 && canvas->keys_to == NULL,
+          "only the screen's program sends its keys elsewhere");
+    CHECK(keys_to(canvas, 71, con->id, 0).result == 0 && canvas->keys_to == con &&
+              !canvas->keys_front,
+          "the canvas's keys go to the console");
+
+    struct input_event got[8];
+    struct input_event a = key(INPUT_EVENT_KEY_DOWN, KEY_A, 0);
+    struct input_event a_up = key(INPUT_EVENT_KEY_UP, KEY_A, 0);
+    route(&a);
+    int n = received(70, got, 8);
+    CHECK(n == 1 && got[0].keycode == KEY_A && received(71, got, 8) == 0 && front == canvas,
+          "a key goes to the console's program; the canvas stays in front");
+    struct input_event click = moved_by(0, 0, 1), release = moved_by(0, 0, 0);
+    route(&click);
+    route(&release);
+    CHECK(received(71, got, 8) == 2 && got[0].type == INPUT_EVENT_MOUSE &&
+              received(70, got, 8) == 0,
+          "the mouse stays the canvas's");
+
+    // At the prompt: a key brings the console to front, and goes to it.
+    CHECK(keys_to(canvas, 71, con->id, SCREEN_KEYS_FRONT).result == 0 && canvas->keys_front,
+          "a key brings the console to front from now");
+    struct input_event shift = key(INPUT_EVENT_KEY_DOWN, KEY_LEFT_CTRL + 1, INPUT_MOD_LEFT_SHIFT);
+    route(&shift);
+    route(&a_up);
+    CHECK(front == canvas && received(70, got, 8) == 2,
+          "a modifier alone and a release go there, and bring nothing to front");
+    route(&a);
+    CHECK(front == con && display_is(con) && received(70, got, 8) == 1 && got[0].keycode == KEY_A,
+          "a key pressed brings the console to front, and is typed there");
+    route(&a);
+    CHECK(front == con && received(70, got, 8) == 1, "the console's keys are its own");
+    struct input_event meta_m = key(INPUT_EVENT_KEY_DOWN, KEY_M, INPUT_MOD_LEFT_GUI);
+    struct input_event m_up = key(INPUT_EVENT_KEY_UP, KEY_M, INPUT_MOD_LEFT_GUI);
+    route(&meta_m);
+    route(&m_up);
+    CHECK(front == canvas && display_is(canvas), "Meta+M to the canvas");
+    route(&a);
+    CHECK(front == con && received(70, got, 8) == 1, "and a key back to the console");
+    CHECK(keys_to(canvas, 71, 0, 0).result == 0 && canvas->keys_to == NULL && !canvas->keys_front,
+          "id 0: the canvas's keys are its own again");
+    ask(SCREEN_FRONT, canvas, 71);
+    route(&a);
+    CHECK(front == canvas && received(71, got, 8) == 1 && received(70, got, 8) == 0,
+          "and go to its program");
+
+    // Closing: the canvas in front gives the front to the console, not to the
+    // next screen; the console closing gives the canvas its keys back.
+    struct screen *third = open_for(72, "third");
+    keys_to(canvas, 71, con->id, 0);
+    ask(SCREEN_FRONT, canvas, 71);
+    ask(SCREEN_CLOSE, canvas, 71);
+    CHECK(front == con && display_is(con) && screen_count == 2,
+          "the canvas closed in front: the console comes to front");
+    canvas = open_for(71, "canvas");
+    keys_to(canvas, 71, con->id, SCREEN_KEYS_FRONT);
+    ask(SCREEN_CLOSE, con, 70);
+    CHECK(canvas->keys_to == NULL && !canvas->keys_front && screen_count == 2,
+          "the console closed: the canvas's keys are its own");
+    ask(SCREEN_FRONT, canvas, 71);
+    route(&a);
+    CHECK(front == canvas && received(71, got, 8) == 1, "and go to its program");
+    ask(SCREEN_CLOSE, canvas, 71);
+    ask(SCREEN_CLOSE, third, 72);
+    CHECK(screen_count == 0 && !fb_held, "closed");
+}
+
 static void test_programs(void) {
     char *argv[] = {"a", "1", "+", "b", "+", "+", "nosuch", "+", "c", "x", "y", "+"};
     start_programs(12, argv, 7);
@@ -825,5 +910,5 @@ static void teardown(void) {
 }
 
 TEST_MAIN(setup, test_open_and_damage, test_two_screens_and_keys, test_closing, test_lending,
-          test_pointer, test_sizes, test_programs,
+          test_pointer, test_sizes, test_keys_to, test_programs,
           teardown)
