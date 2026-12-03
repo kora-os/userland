@@ -86,6 +86,7 @@ run_test console user/libscreen/console.c user/libscreen/screen.c user/libconsol
 run_test cp
 run_test edid user/libscreen/edid.c
 run_test palette user/libscreen/palette.c
+run_test tone
 
 if [ "$failed" -ne 0 ]; then
     echo "user tests: FAILED"
