@@ -3,7 +3,8 @@
  *   tone             440 Hz for half a second
  *   tone HZ [MS]     HZ (20 to 20000) for MS milliseconds (500 unless
  *                    given, 60000 at most)
- *   tone info        the device: its rate, its queue and its outputs
+ *   tone info        the device: its rate, its queue, its voices and its
+ *                    outputs
  *
  * The wave is a quarter of the full scale, on both channels. tone returns
  * once its last frames are queued, which play out for up to the queue's
@@ -45,6 +46,7 @@ static int info(void) {
     printf("sound: %u Hz, %u channels, 16-bit\n", in.rate, in.channels);
     printf("queue: %u frames (%u ms), %u waiting\n", in.queue_frames,
            in.queue_frames * 1000 / in.rate, in.queued_frames);
+    printf("voices: %u, %u notes queued on each\n", in.voices, in.notes);
     printf("outputs:%s\n", in.outputs & SOUND_OUTPUT_JACK ? " audio jack" : " none");
     return 0;
 }
