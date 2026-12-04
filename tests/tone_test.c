@@ -19,6 +19,7 @@
 #define MAX_FRAMES 48000
 
 static int have_device;
+static unsigned int outputs = SOUND_OUTPUT_JACK;
 static long write_limit;  // frames sound_write takes in all before stopping short
 static short played[MAX_FRAMES * 2];
 static long played_frames;
@@ -38,7 +39,7 @@ static long kernel(long number, long a0, long a1, long a2, long a3) {
         in->channels = 2;
         in->queue_frames = 4800;
         in->queued_frames = 1024;
-        in->outputs = SOUND_OUTPUT_JACK;
+        in->outputs = outputs;
         in->voices = 4;
         in->notes = 16;
         return 0;
@@ -155,6 +156,22 @@ static void info_shown(void) {
                       "outputs: audio jack\n",
                       ""),
           "the device");
+    outputs = SOUND_OUTPUT_JACK | SOUND_OUTPUT_HDMI;  // step 5j
+    CHECK(run(2, "info", NULL) == 0 &&
+              printed("sound: 48000 Hz, 2 channels, 16-bit\n"
+                      "queue: 4800 frames (100 ms), 1024 waiting\n"
+                      "voices: 4, 16 notes queued on each\n"
+                      "outputs: audio jack HDMI\n",
+                      ""),
+          "the jack and HDMI");
+    outputs = SOUND_OUTPUT_HDMI;
+    CHECK(run(2, "info", NULL) == 0 && printed("sound: 48000 Hz, 2 channels, 16-bit\n"
+                                               "queue: 4800 frames (100 ms), 1024 waiting\n"
+                                               "voices: 4, 16 notes queued on each\n"
+                                               "outputs: HDMI\n",
+                                               ""),
+          "HDMI alone");
+    outputs = SOUND_OUTPUT_JACK;
 }
 
 TEST_MAIN(tones, stops, usage, info_shown)
