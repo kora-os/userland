@@ -39,6 +39,8 @@ static long kernel(long number, long a0, long a1, long a2, long a3) {
         in->queue_frames = 4800;
         in->queued_frames = 1024;
         in->outputs = SOUND_OUTPUT_JACK;
+        in->voices = 4;
+        in->notes = 16;
         return 0;
     }
     case SYS_SOUND_WRITE: {
@@ -149,6 +151,7 @@ static void info_shown(void) {
     CHECK(run(2, "info", NULL) == 0 &&
               printed("sound: 48000 Hz, 2 channels, 16-bit\n"
                       "queue: 4800 frames (100 ms), 1024 waiting\n"
+                      "voices: 4, 16 notes queued on each\n"
                       "outputs: audio jack\n",
                       ""),
           "the device");
