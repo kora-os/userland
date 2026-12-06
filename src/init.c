@@ -4,7 +4,7 @@
  * KoraCLI, on a screen of its own, under the screen manager (`screens
  * koracli`), and starts it again when it ends (unless it keeps ending at
  * once). Without one there is no shell: the serial line's kernel debug
- * console is all there is.
+ * console is all there is. It assigns s: (sys:s) first.
  */
 #include "libk/koraos.h"
 
@@ -19,6 +19,10 @@ int main(void) {
         puts("init: no display, so no shell; the serial line is the debug console");
         return 0;
     }
+    // s: is sys:s, where KoraCLI finds its settings and startup file
+    // (s:config.py, s:startup.py), as the Amiga's S: holds its scripts. A
+    // card without the directory has no s:.
+    assign("s", "sys:s");
     char *argv[] = {"screens", "koracli", NULL};
     int quick = 0;
     for (;;) {
