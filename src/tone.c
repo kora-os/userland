@@ -1,4 +1,5 @@
-/* tone: a square wave on the sound device, the Pi's audio jack.
+/* tone: a square wave on the sound device: the Pi's audio jack, and HDMI
+ * when the display takes sound.
  *
  *   tone             440 Hz for half a second
  *   tone HZ [MS]     HZ (20 to 20000) for MS milliseconds (500 unless
@@ -47,7 +48,8 @@ static int info(void) {
     printf("queue: %u frames (%u ms), %u waiting\n", in.queue_frames,
            in.queue_frames * 1000 / in.rate, in.queued_frames);
     printf("voices: %u, %u notes queued on each\n", in.voices, in.notes);
-    printf("outputs:%s\n", in.outputs & SOUND_OUTPUT_JACK ? " audio jack" : " none");
+    printf("outputs:%s%s%s\n", in.outputs & SOUND_OUTPUT_JACK ? " audio jack" : "",
+           in.outputs & SOUND_OUTPUT_HDMI ? " HDMI" : "", in.outputs == 0 ? " none" : "");
     return 0;
 }
 
