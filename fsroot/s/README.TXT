@@ -6,7 +6,15 @@ from it at every start, if they are here:
               so the wrappers, functions and variables it defines are
               there at the prompt
 
-Neither comes with KoraOS, so installing KoraOS again leaves yours alone.
+KoraCLI's help reads one more, when you ask for help:
+
+  help.txt    entries of your own, found before KoraCLI's: a line
+              "@ word word ..." and the text help shows for those words
+              (sys:koracli/help.txt has KoraCLI's, in the same form)
+
+None of them comes with KoraOS, so installing KoraOS again leaves yours
+alone.
+
 A startup.py, for instance:
 
   config.mode = "BAS"                  # start in BASIC mode,
