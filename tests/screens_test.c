@@ -884,6 +884,33 @@ static void test_keys_to(void) {
     CHECK(screen_count == 0 && !fb_held, "closed");
 }
 
+static void test_focus_loss(void) {
+    struct screen *shell = open_for(73, "shell");
+    struct screen *game = open_for(74, "game");
+    CHECK(ask(SCREEN_WATCH_FOCUS, game, 73).result == -1, "only the owner can opt in");
+    CHECK(ask(SCREEN_WATCH_FOCUS, game, 74).result == 0, "the game opts in");
+    struct input_event down = key(INPUT_EVENT_KEY_DOWN, KEY_A, 0);
+    struct input_event switch_screen = key(INPUT_EVENT_KEY_DOWN, KEY_M, INPUT_MOD_LEFT_GUI);
+    route(&down);
+    route(&switch_screen);
+    struct input_event got[SCREEN_BATCH];
+    CHECK(received(74, got, SCREEN_BATCH) == 2 && got[0].keycode == KEY_A &&
+              got[1].type == SCREEN_EVENT_FOCUS_LOST,
+          "Meta+M delivers focus loss after earlier keys");
+    CHECK(received(73, got, SCREEN_BATCH) == 0, "the shell did not opt in or get the hotkey");
+    to_front(game);
+    for (unsigned i = 0; i < SCREEN_PENDING; i++) {
+        route(&down);
+    }
+    keys_to(game, 74, shell->id, 0);
+    CHECK(game->head - game->tail == SCREEN_PENDING &&
+              game->pending[(game->head - 1) % SCREEN_PENDING].type == SCREEN_EVENT_FOCUS_LOST,
+          "a full queue retains focus loss after the remaining keys");
+    meta_m_held = 0;
+    ask(SCREEN_CLOSE, game, 74);
+    ask(SCREEN_CLOSE, shell, 73);
+}
+
 static void test_programs(void) {
     char *argv[] = {"a", "1", "+", "b", "+", "+", "nosuch", "+", "c", "x", "y", "+"};
     start_programs(12, argv, 7);
@@ -910,5 +937,5 @@ static void teardown(void) {
 }
 
 TEST_MAIN(setup, test_open_and_damage, test_two_screens_and_keys, test_closing, test_lending,
-          test_pointer, test_sizes, test_keys_to, test_programs,
+          test_pointer, test_sizes, test_keys_to, test_focus_loss, test_programs,
           teardown)
