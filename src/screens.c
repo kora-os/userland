@@ -62,6 +62,7 @@ struct screen {
      * for its own; with keys_front, a key pressed brings that one to front. */
     struct screen *keys_to;
     int keys_front;
+    int watch_focus;
 };
 
 /* A message of events. It stays the manager's until the program replies (or
@@ -337,8 +338,32 @@ static void show_front(void) {
     draw_pointer();
 }
 
+static struct screen *key_screen(void) {
+    if (!holding || front == NULL) {
+        return NULL;
+    }
+    return front->keys_to != NULL ? front->keys_to : front;
+}
+
+static void focus_changed(struct screen *previous) {
+    if (previous == NULL || !previous->watch_focus || previous == key_screen()) {
+        return;
+    }
+    /* A client must see the reset even if its queue is full. Put it after
+     * the older events so they cannot make a released key stick again. */
+    if (previous->head - previous->tail == SCREEN_PENDING) {
+        previous->tail++;
+        previous->lost++;
+    }
+    previous->pending[previous->head++ % SCREEN_PENDING] =
+        (struct input_event){.type = SCREEN_EVENT_FOCUS_LOST};
+    previous->last_moved = 0;
+}
+
 static void to_front(struct screen *screen) {
+    struct screen *previous = key_screen();
     front = screen;
+    focus_changed(previous);
     if (holding) {
         show_front();
         input_focus(screen->owner);
@@ -349,6 +374,7 @@ static void to_front(struct screen *screen) {
 /* Take the display and the keyboard from the console (the first screen
  * opens), or give them back (the last one closed: the console redraws). */
 static int hold(int on) {
+    struct screen *previous = key_screen();
     if (on) {
         if (fb_claim(1) != 0) {
             return -1;
@@ -365,6 +391,7 @@ static int hold(int on) {
         pointer_drawn = 0;  /* the console draws over it */
     }
     holding = on;
+    focus_changed(previous);
     return 0;
 }
 
@@ -602,12 +629,18 @@ static void serve(struct screen_request *request, int sender) {
             to = screens[i]->id == request->id ? screens[i] : to;
         }
         if (request->id == 0 || (to != NULL && to != screen)) {
+            struct screen *previous = key_screen();
             screen->keys_to = to;
             screen->keys_front = to != NULL && (request->flags & SCREEN_KEYS_FRONT) != 0;
+            focus_changed(previous);
             request->result = 0;
         }
         break;
     }
+    case SCREEN_WATCH_FOCUS:
+        screen->watch_focus = 1;
+        request->result = 0;
+        break;
     case SCREEN_CLOSE:
         close_screen(screen, "closed by its program");
         request->result = 0;
