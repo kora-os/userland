@@ -84,6 +84,7 @@ run_test condemo libconsole/term.c libconsole/term_render.c libconsole/font.c li
 run_test screens libscreen/screen.c
 run_test cp
 run_test tone
+run_test display libscreen/edid.c
 
 if [ "$failed" -ne 0 ]; then
     echo "userland tests: FAILED"
