@@ -18,3 +18,27 @@ beside `kernel`, `koracli` and the emulators). The kernel's handbook
   (`tests/run-qemu-smoke.py`), in a branch of the same name as this one's.
 - Follow the clang-flavored C style of the kernel: four-space indent,
   same-line braces, snake_case.
+- Tests: `tests/README.md` (program tests, fonts, the fd check).
+
+## The programs
+
+- init (`src/init.c`) runs `screens koracli` with a display (no shell
+  without one) and starts it again when it ends.
+- The screen manager is `src/screens.c`; its clients use the kernel's
+  `user/libscreen` (`screen_open`, `screen_damage`, `screen_event`,
+  `screen_gone`). Neither side writes into the other's memory (no MMU to
+  catch it): a screen's pixels are its program's, which the manager only
+  reads; keys are the manager's messages on the screen's port. Meta+M is its
+  hotkey. It keeps the mouse pointer, drawn over the front screen (hidden by
+  typing), and sends mouse events at its position. A screen is the
+  display's size or its own (`screen_open_size`, `screen_resize`,
+  `SCREEN_RESIZE`): the manager scales the front one to the display (aspect
+  kept, centred between black bands, a whole factor when it fits twice), and
+  gives mouse positions in the screen's pixels (`tests/screens_test.c`).
+- `newcon` opens a console on a screen of its own (the kernel's
+  `user/libscreen/console.c`); `condemo` draws libconsole's consoles in
+  windows; `display` shows the display's size and the monitor's EDID and
+  sizes the console's screen (`display WxH`, `display full`); `font` sends
+  a font to the console; `tone` plays a square wave on the sound device.
+- The fonts in `sys:fonts` are Spleen's BDFs (`third_party/spleen`,
+  `PROVENANCE.md`), converted to PSF2 by `scripts/bdf2psf.py` at build time.
