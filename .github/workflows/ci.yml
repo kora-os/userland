@@ -24,6 +24,8 @@ jobs:
         run: git clone --depth 1 https://github.com/kora-os/kernel.git build/kernel
       - name: Install the toolchain
         run: |
+          # The runner's Microsoft package source answers 403 now and then; nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld llvm cmake
       - name: Make AddressSanitizer usable
@@ -40,3 +42,9 @@ jobs:
           cmake --build build/aarch64 --parallel 4
           cmake --install build/aarch64 --prefix build/stage
           test -x build/stage/bin/init && test -f build/stage/fonts/spleen-8x16.psf
+  # The system with this change in kora's userland submodule: the userfs, every
+  # kernel target, the QEMU smoke test and its profiles, the emulators.
+  system:
+    uses: kora-os/kora/.github/workflows/system.yml@main
+    with:
+      component: userland
