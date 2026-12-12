@@ -15,16 +15,16 @@
 #include "fake_syscall.h"
 
 #define main gfxdemo_main
-#include "../gfxdemo.c"
+#include "../src/gfxdemo.c"
 #undef main
 #define main termdemo_main
-#include "../termdemo.c"
+#include "../src/termdemo.c"
 #undef main
 #define main jobdemo_main
-#include "../jobdemo.c"
+#include "../src/jobdemo.c"
 #undef main
 #define main pindemo_main
-#include "../pindemo.c"
+#include "../src/pindemo.c"
 #undef main
 
 // The clock: koraos.h leaves uptime_us() to the host test.

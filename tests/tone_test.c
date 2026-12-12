@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Host tests of the tone tool (user/tone.c) on the fake kernel, which plays
+// Host tests of the tone tool (src/tone.c) on the fake kernel, which plays
 // the sound device: sound_info's answer, and the frames sound_write is given
 // kept to be looked at (or none: QEMU and virt). A write can stop short, as
 // a break makes it.
@@ -13,7 +13,7 @@
 #include "fake_syscall.h"
 
 #define main tone_main
-#include "../tone.c"
+#include "../src/tone.c"
 #undef main
 
 #define MAX_FRAMES 48000

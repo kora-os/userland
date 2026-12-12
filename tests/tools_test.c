@@ -14,37 +14,37 @@
 #include "fake_syscall.h"
 
 #define main echo_main
-#include "../echo.c"
+#include "../src/echo.c"
 #undef main
 #define main hello_main
-#include "../hello.c"
+#include "../src/hello.c"
 #undef main
 #define main cat_main
-#include "../cat.c"
+#include "../src/cat.c"
 #undef main
 #define main ls_main
-#include "../ls.c"
+#include "../src/ls.c"
 #undef main
 #define main mkdir_main
-#include "../mkdir.c"
+#include "../src/mkdir.c"
 #undef main
 #define main rmdir_main
-#include "../rmdir.c"
+#include "../src/rmdir.c"
 #undef main
 #define main rm_main
-#include "../rm.c"
+#include "../src/rm.c"
 #undef main
 #define main mv_main
-#include "../mv.c"
+#include "../src/mv.c"
 #undef main
 #define main ps_main
-#include "../ps.c"
+#include "../src/ps.c"
 #undef main
 #define main init_main
-#include "../init.c"
+#include "../src/init.c"
 #undef main
 #define main font_main
-#include "../font.c"
+#include "../src/font.c"
 #undef main
 
 // The calls the fake kernel leaves to the test: a directory listing, a task

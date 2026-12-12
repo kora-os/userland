@@ -13,7 +13,7 @@
 #include "fake_syscall.h"
 
 #define main condemo_main
-#include "../condemo.c"
+#include "../src/condemo.c"
 #undef main
 #include "libconsole/font8x8.h"
 

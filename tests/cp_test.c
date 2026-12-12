@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Host test of the actual cp utility (user/cp.c) on the fake kernel: short
+// Host test of the actual cp utility (src/cp.c) on the fake kernel: short
 // reads and writes under its file streams, an existing destination, a write
 // the disk refuses, a failing sync, and sources that cannot be copied.
 
@@ -12,7 +12,7 @@
 #include "fake_syscall.h"
 
 #define main cp_main
-#include "../cp.c"
+#include "../src/cp.c"
 #undef main
 
 static char source_bytes[7000];

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Host test of the screen manager (user/screens.c) on the fake kernel: its
+// Host test of the screen manager (src/screens.c) on the fake kernel: its
 // requests, what it copies to the display (host memory with padding that must
 // stay untouched) from the programs' own pixels, Meta+M, where the keys go
 // (messages on the screen's port, one out at a time, the rest waiting, a
@@ -18,7 +18,7 @@
 #include "fake_syscall.h"
 
 #define main screens_main
-#include "../screens.c"
+#include "../src/screens.c"
 #undef main
 
 #define WIDTH 64

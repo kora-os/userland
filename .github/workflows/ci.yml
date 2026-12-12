@@ -1,0 +1,42 @@
+name: CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: userland-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: Host tests and AArch64 build
+    runs-on: ubuntu-24.04
+    env:
+      KORAOS_KERNEL: ${{ github.workspace }}/build/kernel
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check out the kernel (its SDK)
+        run: git clone --depth 1 https://github.com/kora-os/kernel.git build/kernel
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm cmake
+      - name: Make AddressSanitizer usable
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Host tests of the programs
+        run: tests/run-tests.sh
+      - name: Font converter
+        run: tests/run-font-tests.py
+      - name: Console streams, not fds
+        run: tests/check-console-fds.py
+      - name: Build and install for AArch64
+        run: |
+          cmake -S . -B build/aarch64 -DKORAOS_KERNEL="$KORAOS_KERNEL"
+          cmake --build build/aarch64 --parallel 4
+          cmake --install build/aarch64 --prefix build/stage
+          test -x build/stage/bin/init && test -f build/stage/fonts/spleen-8x16.psf

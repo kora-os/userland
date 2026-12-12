@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Build and run the host tests of the user programs and of libk's console
-# code (user/tests). The programs are compiled with the host compiler, under
-# AddressSanitizer + UndefinedBehaviorSanitizer, against the KoraOS libc
-# itself: its headers shadow the host's and its sources are built for the
-# host with their symbols renamed (user/libc/tests/host_rename.h). The kernel
-# is the libc tests' fake one (user/libc/tests/fake_syscall.c), which libk's
-# syscall stubs reach through user/tests/libk_host.c. So a program's printf,
-# its file streams and its raw read() all end in the same fake console and
-# in-memory filesystem. No cross toolchain or QEMU needed.
+# Build and run the host tests of the programs (tests/*_test.c). Each test
+# includes the program it tests and is compiled with the host compiler,
+# under AddressSanitizer + UndefinedBehaviorSanitizer, against the KoraOS
+# libc itself, from the kernel checkout: its headers shadow the host's and
+# its sources are built for the host with their symbols renamed
+# (user/libc/tests/host_rename.h). The kernel is the libc tests' fake one
+# (user/libc/tests/fake_syscall.c), which libk's syscall stubs reach through
+# the kernel's user/tests/libk_host.c. So a program's printf, its file streams
+# and its raw read() all end in the same fake console and in-memory
+# filesystem. No cross toolchain or QEMU needed.
 #
-# Usage: tests/run-user-tests.sh        (CC=... to pick the host compiler)
+# Usage: tests/run-tests.sh   (KORAOS_KERNEL=... for the kernel checkout,
+#                              default ../kernel; CC=... for the host compiler)
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="$ROOT/build/host-tests/user"
+KERNEL="$(cd "${KORAOS_KERNEL:-$ROOT/../kernel}" && pwd)"
+OUT="$ROOT/build/host-tests"
 CC="${CC:-clang}"
-LIBC="$ROOT/user/libc"
+LIBC="$KERNEL/user/libc"
+[ -f "$KERNEL/user/tests/libk_host.c" ] || { echo "No kernel checkout at $KERNEL (set KORAOS_KERNEL)"; exit 1; }
 
 # As the libc's own host tests (LIBC_HOST_FLAGS in user/libc/CMakeLists.txt).
 LIBC_FLAGS=(
@@ -30,19 +34,18 @@ LIBC_FLAGS=(
 )
 USER_FLAGS=(
     "${LIBC_FLAGS[@]}"
-    -I "$ROOT/user" -I "$ROOT/user/tests"
-    -include "$ROOT/user/tests/libk_host_rename.h"
+    -I "$KERNEL/user" -I "$KERNEL/user/tests"
+    -include "$KERNEL/user/tests/libk_host_rename.h"
     -DLIBK_HOST_TEST  # koraos.h: the test supplies uptime_us()
-    -pthread          # host threads stand in for KoraOS threads (libk_threads)
+    -pthread          # host threads stand in for KoraOS threads
 )
 
 mkdir -p "$OUT/libc"
 failed=0
 
 # The whole libc and the fake kernel, once, as host objects. All but src/math:
-# no user program calls <math.h> yet, and that directory needs flags of its
-# own and has AArch64-only files (see user/libc/CMakeLists.txt, whose
-# math_test covers it).
+# no program calls <math.h> yet, and that directory needs flags of its own and
+# has AArch64-only files (the libc's math_test covers it).
 objects=()
 while IFS= read -r src; do
     name="${src#"$LIBC/"}"
@@ -51,20 +54,20 @@ while IFS= read -r src; do
     objects+=("$obj")
 done < <(find "$LIBC/src" -name '*.c' -not -path '*/math/*' | sort; echo "$LIBC/tests/fake_syscall.c";
          echo "$LIBC/tests/fake_std.c")
-"$CC" "${USER_FLAGS[@]}" -c -o "$OUT/libk_host.o" "$ROOT/user/tests/libk_host.c"
+"$CC" "${USER_FLAGS[@]}" -c -o "$OUT/libk_host.o" "$KERNEL/user/tests/libk_host.c"
 objects+=("$OUT/libk_host.o")
 
-# run_test <name> [libk sources...]: user/tests/<name>_test.c, which includes
-# the program it tests, plus the libk sources that program links.
+# run_test <name> [kernel sources...]: tests/<name>_test.c, which includes the
+# program it tests, plus the library sources (in the kernel's user/) it links.
 run_test() {
     local name="$1"
     shift
     local sources=()
     for src in "$@"; do
-        sources+=("$ROOT/$src")
+        sources+=("$KERNEL/user/$src")
     done
-    echo "== user/$name"
-    if ! "$CC" "${USER_FLAGS[@]}" -o "$OUT/${name}_test" "$ROOT/user/tests/${name}_test.c" \
+    echo "== $name"
+    if ! "$CC" "${USER_FLAGS[@]}" -o "$OUT/${name}_test" "$ROOT/tests/${name}_test.c" \
             ${sources[@]+"${sources[@]}"} "${objects[@]}"; then
         echo "   BUILD FAILED"
         failed=1
@@ -75,21 +78,15 @@ run_test() {
     fi
 }
 
-run_test libk_console
-run_test libk_threads user/libk/mutex.c user/libk/job.c user/libk/heap.c
 run_test tools
-run_test demos user/libk/job.c user/libscreen/screen.c
-run_test condemo user/libconsole/term.c user/libconsole/term_render.c user/libconsole/font.c user/libscreen/screen.c
-run_test screens user/libscreen/screen.c
-run_test console user/libscreen/console.c user/libscreen/screen.c user/libconsole/term.c \
-    user/libconsole/term_render.c user/libconsole/font.c user/libconsole/edit.c user/libconsole/keys.c
+run_test demos libk/job.c libscreen/screen.c
+run_test condemo libconsole/term.c libconsole/term_render.c libconsole/font.c libscreen/screen.c
+run_test screens libscreen/screen.c
 run_test cp
-run_test edid user/libscreen/edid.c
-run_test palette user/libscreen/palette.c
 run_test tone
 
 if [ "$failed" -ne 0 ]; then
-    echo "user tests: FAILED"
+    echo "userland tests: FAILED"
     exit 1
 fi
-echo "user tests: all passed"
+echo "userland tests: all passed"
