@@ -29,7 +29,11 @@ beside `kernel`, `koracli` and the emulators). The kernel's handbook
   `screen_gone`). Neither side writes into the other's memory (no MMU to
   catch it): a screen's pixels are its program's, which the manager only
   reads; keys are the manager's messages on the screen's port. Meta+M is its
-  hotkey. It keeps the mouse pointer, drawn over the front screen (hidden by
+  hotkey. It draws into the display's buffer not shown and flips
+  (`update()`): a damage that comes while the last flip waits is replied to
+  at the next frame, so programs' pixels are read only while they wait; keep
+  it so, and draw the pointer alone (on the buffer shown, as a frame begins)
+  without reading them. It keeps the mouse pointer, drawn over the front screen (hidden by
   typing), and sends mouse events at its position. A screen is the
   display's size or its own (`screen_open_size`, `screen_resize`,
   `SCREEN_RESIZE`): the manager scales the front one to the display (aspect
