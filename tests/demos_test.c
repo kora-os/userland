@@ -69,13 +69,18 @@ static int reap_codes[MAX_CHILDREN];   // and its exit code
 #define MANAGER_PORT 3
 #define MANAGER_PID 2
 #define SCREEN_BIT 9
+#define FRAME_BIT 10
 static int manager_runs, screen_damaged, screen_closed, events_replied, next_port;
+static int next_bit = SCREEN_BIT;
 static int event_port, events_waiting, manager_ended, manager_ended_later;
 static int the_screen;  // the manager's name for it
 static const unsigned *screen_pixels;
 static unsigned screen_pitch;
 static struct screen_events enter = {1, {{.type = INPUT_EVENT_KEY_DOWN, .keycode = KEY_ENTER}}};
 static struct screen_request *last_request;
+// gfxdemo's bars: frame signals until Enter (Escape) comes.
+static int frames_watched, frames_left, pictures_red;
+static unsigned long frame_count;
 
 static void serve_screen(struct screen_request *r) {
     last_request = r;
@@ -93,6 +98,7 @@ static void serve_screen(struct screen_request *r) {
         r->pid = MANAGER_PID;
         break;
     case SCREEN_DAMAGE:
+        pictures_red += screen_pixels[0] == 0x00ff0000u;
         screen_damaged = r->x == 0 && r->y == 0 && r->width == FB_WIDTH && r->height == FB_HEIGHT;
         for (int y = r->y; y < r->y + r->height; y++) {
             memcpy(framebuffer + y * FB_STRIDE + r->x,
@@ -115,7 +121,14 @@ static long kernel(long number, long a0, long a1, long a2, long a3) {
     case SYS_PORT_CREATE:
         return ++next_port;
     case SYS_SIG_ALLOC:
-        return SCREEN_BIT;
+        return next_bit++;
+    case SYS_DISPLAY_FRAMES:
+        CHECK(a0 == -1 || a0 == FRAME_BIT, "frames have a signal of their own");
+        frames_watched = a0 != -1;
+        return 0;
+    case SYS_DISPLAY_STATE:
+        *(struct display_state *)a0 = (struct display_state){.frame = frame_count};
+        return 0;
     case SYS_PORT_DELETE:
     case SYS_SIG_FREE:
     case SYS_PORT_SIGNAL:
@@ -142,7 +155,13 @@ static long kernel(long number, long a0, long a1, long a2, long a3) {
         events_replied += (void *)a0 == &enter;
         return 0;
     case SYS_SIG_WAIT:
-        CHECK(a0 == SIG_MASK(SCREEN_BIT), "it waits for its screen's keys");
+        CHECK(a0 == (SIG_MASK(SCREEN_BIT) | (frames_watched ? SIG_MASK(FRAME_BIT) : 0)),
+              "it waits for its screen's keys, and the frames it watches");
+        if (frames_watched && frames_left > 0) {
+            frames_left--;
+            frame_count++;
+            return SIG_MASK(FRAME_BIT);
+        }
         if (manager_ended_later) {
             manager_ended = 1;  // its end sets the screen's signal, with no keys
         } else {
@@ -232,6 +251,9 @@ static void reset(void) {
     manager_runs = screen_damaged = screen_closed = events_replied = 0;
     next_port = MANAGER_PORT;
     event_port = events_waiting = manager_ended = manager_ended_later = 0;
+    next_bit = SCREEN_BIT;
+    frames_watched = frames_left = pictures_red = 0;
+    frame_count = 100;
 }
 
 // main returns here instead of going through exit(), so stdout is flushed by
@@ -293,6 +315,35 @@ static void test_gfxdemo(void) {
               printed("gfxdemo: painted 16x8 on screen 2, Escape closes it\n", ""),
           "gfxdemo on a screen ends when the manager has ended");
     CHECK(screen_damaged && !screen_closed, "no request goes to a manager that has ended");
+
+    // Its moving bars: a picture at every frame, whole ones.
+    reset();
+    manager_runs = have_framebuffer = 1;
+    frames_left = 3;
+    enter.events[0].keycode = KEY_ESCAPE;
+    CHECK(RUN(gfxdemo, "gfxdemo", "bars") == 0 &&
+              printed("gfxdemo: bars on screen 2, Escape closes it\n"
+                      "gfxdemo: 3 pictures in 3 frames\n", ""),
+          "three frames, three pictures, then Escape");
+    CHECK(screen_damaged && pictures_red == 0 && screen_closed && !frames_watched,
+          "no red is shown; the screen is closed and the frames no longer watched");
+    int white = 0, black = 0;
+    for (unsigned x = 0; x < FB_WIDTH; x++) {
+        white += pixel(x, 0) == 0x00ffffffu && pixel(x, FB_HEIGHT - 1) == 0x00ffffffu;
+        black += pixel(x, 0) == 0 && pixel(x, FB_HEIGHT - 1) == 0;
+    }
+    CHECK(white == 4 && black == 12, "a bar in four, whole from top to bottom (%d)", white);
+    reset();
+    manager_runs = have_framebuffer = 1;
+    frames_left = 1000;
+    clock_step = 100000;
+    CHECK(RUN(gfxdemo, "gfxdemo", "bars", "1") == 0 && frames_left > 900 && screen_closed,
+          "or for a number of seconds");
+    enter.events[0].keycode = KEY_ENTER;
+    reset();
+    CHECK(RUN(gfxdemo, "gfxdemo", "bars") == 1 &&
+              printed("", "gfxdemo: the bars need the screen manager\n"),
+          "the bars need a screen");
 }
 
 static int termdemo_run(int argc, char **argv) {

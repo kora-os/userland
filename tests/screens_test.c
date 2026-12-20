@@ -27,7 +27,13 @@
 #define UNTOUCHED 0x55555555u
 #define RED 0x00FF0000u
 #define BLUE 0x000000FFu
-static unsigned display_pixels[HEIGHT * STRIDE];
+// The display's buffers: the second only when `two_buffers`, and then the
+// tests below run with frames that come at once, or (`hold_flips`) when the
+// test says.
+static unsigned display_buffers[2][HEIGHT * STRIDE];
+static int two_buffers, hold_flips, refuse_flips, flip_pending, shown_buffer, flips;
+static int frame_watch = -1, refuse_watch;
+#define display_pixels display_buffers[shown_buffer]
 
 // The fake kernel's answers to what screens asks.
 #define MAX_PIDS 200
@@ -46,6 +52,8 @@ static char spawned[8][64];
 static int spawn_count, spawn_flags_seen;
 static int reaped_pid = -1;
 static int fb_held, input_held_bit = -1, refuse_display;
+static void *replied[8];  // requests that waited
+static int replied_count;
 
 static long kernel(long number, long a0, long a1, long a2, long a3) {
     (void)a3;
@@ -66,6 +74,39 @@ static long kernel(long number, long a0, long a1, long a2, long a3) {
     case SYS_INPUT_CLAIM:
         CHECK(a0 == -1 || a0 == input_bit, "the keyboard is claimed on the input signal");
         input_held_bit = (int)a0;
+        return 0;
+    case SYS_DISPLAY_STATE:
+        if (!two_buffers) {
+            return -1;
+        }
+        if (refuse_watch) {
+            flip_pending = 0;  // the manager polls: a frame passes
+        }
+        *(struct display_state *)a0 = (struct display_state){
+            .buffers = {(unsigned long)display_buffers[0], (unsigned long)display_buffers[1]},
+            .shown = (unsigned)shown_buffer, .pending = (unsigned)flip_pending,
+            .width = WIDTH, .height = HEIGHT, .pitch = STRIDE * 4, .bpp = 32};
+        return 0;
+    case SYS_DISPLAY_FLIP:
+        CHECK(two_buffers && fb_held && !flip_pending, "a flip of two buffers, held, one at a time");
+        if (refuse_flips) {
+            return -1;
+        }
+        shown_buffer ^= 1;
+        flip_pending = hold_flips;
+        flips++;
+        return 1;
+    case SYS_DISPLAY_FRAMES:
+        CHECK(a0 == -1 || a0 == frame_bit, "the frames are watched on the frame signal");
+        if (a0 >= 0 && refuse_watch) {
+            return -1;
+        }
+        frame_watch = (int)a0;
+        return 0;
+    case SYS_MSLEEP:
+        return 0;
+    case SYS_PORT_REPLY:
+        replied[replied_count++ % 8] = (void *)a0;
         return 0;
     case SYS_GETPID:
         return 2;
@@ -108,13 +149,24 @@ static long kernel(long number, long a0, long a1, long a2, long a3) {
 
 static void reset_display(void) {
     for (unsigned i = 0; i < HEIGHT * STRIDE; i++) {
-        display_pixels[i] = UNTOUCHED;
+        display_buffers[0][i] = display_buffers[1][i] = UNTOUCHED;
     }
-    display = (struct fb_info){(unsigned long)display_pixels, WIDTH, HEIGHT, STRIDE * 4, 32};
+    shown_buffer = flip_pending = 0;
+    display = (struct fb_info){(unsigned long)display_buffers[0], WIDTH, HEIGHT, STRIDE * 4, 32};
+    frame_bit = 22;
     end_bit = 20;
     input_bit = 21;
     reply_port = 7;
 }
+
+// Every event with the frame after it, when the pointer moves.
+static void route_framed(const struct input_event *event) {
+    route(event);
+    if (two_buffers && !hold_flips) {
+        update(1);
+    }
+}
+#define route route_framed
 
 static unsigned shown(int x, int y) {
     return display_pixels[y * STRIDE + x];
@@ -175,6 +227,12 @@ static void damage(struct screen *screen, int sender, int x, int y, int width, i
                                      .width = width, .height = height};
     serve(&request, sender);
     CHECK(request.result == want, "damage %d,%d %dx%d: %d", x, y, width, height, request.result);
+}
+
+// Both buffers have what the screen shows (all but its corner): a test that
+// then draws more than it reports sees only what it reports.
+static void catch_up(struct screen *screen, int sender) {
+    damage(screen, sender, 0, 0, 1, 1, 0);
 }
 
 static struct input_event key(int type, int keycode, int modifiers) {
@@ -609,6 +667,7 @@ static void test_pointer(void) {
 
     e = moved_to(INPUT_ABS_MAX / 4 + 1, INPUT_ABS_MAX / 4 + 1);
     route(&e);
+    catch_up(a, 50);
     fill(a, 0, 0, WIDTH, HEIGHT, BLUE);
     damage(a, 50, 0, 0, WIDTH / 2, HEIGHT / 2, 0);
     CHECK(display_with_pointer(a, WIDTH / 4, HEIGHT / 4) == 0 && shown(0, 0) == BLUE &&
@@ -645,7 +704,7 @@ static void test_pointer(void) {
           "and goes to the new front's program");
     received(51, got, 8);
 
-    CHECK(ask(SCREEN_LEND, NULL, 52).result == 0 && !pointer_drawn,
+    CHECK(ask(SCREEN_LEND, NULL, 52).result == 0 && !holding,
           "lent: the console draws over it");
     for (unsigned i = 0; i < HEIGHT * STRIDE; i++) {
         display_pixels[i] = UNTOUCHED;
@@ -733,6 +792,7 @@ static void test_sizes(void) {
               shown(2, 9) == wide[0],
           "shown at once, black bands around it");
 
+    catch_up(a, 60);
     for (int i = 0; i < 20 * 10; i++) {
         wide[i] = BLUE;
     }
@@ -765,6 +825,7 @@ static void test_sizes(void) {
     CHECK(r.result == 0 && a->view_x == 8 && a->view_y == 0 && a->view_width == 48 &&
               a->view_height == 48 && display_scaled(a, 8, 0, 48, 48),
           "40x40 does not fit twice: scaled to the display's height, 1.2 times");
+    catch_up(a, 60);
     for (int i = 0; i < 40 * 40; i++) {
         square[i] = RED;
     }
@@ -911,6 +972,148 @@ static void test_focus_loss(void) {
     ask(SCREEN_CLOSE, shell, 73);
 }
 
+// Two buffers, the flips done when the test says.
+static int serve_damage(struct screen_request *r, struct screen *s, int pid, int x, int y,
+                        int width, int height) {
+    *r = (struct screen_request){.op = SCREEN_DAMAGE, .screen = s, .x = x, .y = y, .width = width,
+                                 .height = height};
+    int later = serve(r, pid);
+    if (later) {
+        reply_later(r);
+    }
+    return later;
+}
+
+static void next_frame(void) {
+    flip_pending = 0;
+    if (watching) {
+        update(1);
+    }
+}
+
+static void test_flips(void) {
+    two_buffers = 1;
+    reset_display();
+    pointer_init();
+    struct screen *a = open_for(80, "flips");
+    CHECK(buffer_count == 2 && shown_buffer == 1 && display_is(a) &&
+              display_buffers[0][0] == UNTOUCHED,
+          "the first picture goes into the buffer not shown, which is flipped to");
+    hold_flips = 1;
+    flips = replied_count = 0;
+
+    struct screen_request r, later;
+    fill(a, 0, 0, WIDTH, HEIGHT, RED);
+    CHECK(serve_damage(&r, a, 80, 0, 0, WIDTH, HEIGHT) == 0 && flips == 1 && display_is(a),
+          "no flip waits: the picture is copied and replied to at once");
+    unsigned before = display_buffers[shown_buffer ^ 1][5];
+    fill(a, 0, 0, 8, 8, BLUE);
+    CHECK(serve_damage(&later, a, 80, 0, 0, 8, 8) == 1 && flips == 1 && watching &&
+              frame_watch == frame_bit && replied_count == 0 &&
+              display_buffers[shown_buffer ^ 1][5] == before,
+          "the next one waits for the display to leave the other buffer, which is not touched");
+    update(1);
+    CHECK(flips == 1 && replied_count == 0, "a frame begun too early: still waiting");
+    next_frame();
+    CHECK(flips == 2 && replied_count == 1 && replied[0] == &later && display_is(a),
+          "at the frame: copied, with what the buffer missed, flipped to and replied");
+    CHECK(!watching && frame_watch == -1, "nothing left to do: no more frame signals");
+
+    // The other buffer lacks only the last rectangle. What the program draws
+    // and has not reported stays out of sight.
+    next_frame();
+    fill(a, 20, 20, 4, 4, BLUE);
+    serve_damage(&r, a, 80, 20, 20, 4, 4);
+    CHECK(display_is(a), "both rectangles reach the second buffer");
+    next_frame();
+    fill(a, 0, 0, 8, 8, BLACK);  // half of the next picture
+    int at = flips;
+    struct input_event e = moved_by(0, 0, INPUT_BUTTON_LEFT);
+    route(&e);
+    CHECK(pointer_shown && !buffers[showing].pointer_drawn && watching,
+          "the pointer waits for a frame to begin");
+    next_frame();
+    CHECK(flips == at && buffers[showing].pointer_drawn && shown(0, 0) == BLUE &&
+              shown(WIDTH / 2, HEIGHT / 2) == POINTER_EDGE && !watching,
+          "then is drawn on the buffer shown, and the picture under way is not");
+    e = moved_by(-WIDTH, -HEIGHT, INPUT_BUTTON_LEFT);
+    route(&e);
+    next_frame();
+    CHECK(shown(1, 2) == POINTER_FILL && shown(4, 1) == BLUE &&
+              shown(WIDTH / 2, HEIGHT / 2) == RED,
+          "moved, what was under it is as it was shown");
+    serve_damage(&r, a, 80, 0, 0, 8, 8);
+    CHECK(flips == at + 1 && display_with_pointer(a, 0, 0), "the next picture, the pointer on it");
+    next_frame();
+    fill(a, 40, 0, 8, 8, BLUE);
+    serve_damage(&r, a, 80, 40, 0, 8, 8);
+    CHECK(display_with_pointer(a, 0, 0), "and on the other buffer");
+    struct input_event typed_a = key(INPUT_EVENT_KEY_DOWN, KEY_A, 0);
+    route(&typed_a);
+    next_frame();
+    CHECK(display_is(a), "typing hides it at a frame");
+
+    // Many rectangles: more than the list holds still all show.
+    next_frame();
+    for (int i = 0; i < 3 * STALE_MAX; i++) {
+        fill(a, i * 2, i, 3, 2, 0x100u + (unsigned)i);
+        serve_damage(&r, a, 80, i * 2, i, 3, 2);
+    }
+    next_frame();
+    CHECK(display_is(a) && waiting_count == 0, "a list of rectangles that overflows loses none");
+    next_frame();
+
+    // Another screen comes to front while a picture waits.
+    struct screen *b = open_for(81, "other");
+    replied_count = 0;
+    serve_damage(&r, b, 81, 0, 0, 4, 4);
+    to_front(a);
+    next_frame();
+    CHECK(display_is(a) && replied_count == 1 && replied[0] == &r,
+          "the screen now in front shows, and the one behind is replied to");
+    CHECK(serve_damage(&later, b, 81, 0, 0, 4, 4) == 0, "behind, nothing waits");
+    next_frame();
+
+    // Lent while a picture waits: replied, and the frames no longer watched.
+    serve_damage(&later, a, 80, 0, 0, 4, 4);
+    replied_count = 0;
+    CHECK(serve_damage(&r, a, 80, 0, 0, 4, 4) == 1, "a picture waits");
+    CHECK(ask(SCREEN_LEND, NULL, 82).result == 0 && replied_count == 1 && !watching,
+          "lent: nothing waits any more");
+    ask(SCREEN_RETURN, NULL, 82);  // the last flip still waits
+    CHECK(flipping && watching, "returned with a flip waiting: not drawn into yet");
+    next_frame();
+    CHECK(display_is(a), "shown from the frame on");
+    next_frame();
+
+    // The firmware refuses a flip, or no frame signal is left.
+    refuse_flips = 1;
+    fill(a, 0, 0, WIDTH, HEIGHT, BLUE);
+    CHECK(serve_damage(&r, a, 80, 0, 0, WIDTH, HEIGHT) == 0 && display_is(a),
+          "a flip refused: copied to the buffer shown");
+    refuse_flips = 0;
+    refuse_watch = 1;
+    flip_pending = flipping = 1;
+    fill(a, 0, 0, WIDTH, HEIGHT, RED);
+    CHECK(serve_damage(&r, a, 80, 0, 0, WIDTH, HEIGHT) == 0 && display_is(a),
+          "no signal to be had: it waits for the frame itself");
+    refuse_watch = 0;
+
+    hold_flips = flip_pending = 0;
+    ask(SCREEN_CLOSE, a, 80);
+    ask(SCREEN_CLOSE, b, 81);
+    CHECK(screen_count == 0 && !fb_held && !watching, "closed");
+}
+
+// The tests above on a display of one buffer, again with two.
+static void one_buffer(void) {
+    CHECK(buffer_count == 1, "one buffer until here");
+    two_buffers = 1;
+    next_id = 1;
+    memset(ended, 0, sizeof(ended));
+    memset(watched, 0, sizeof(watched));
+}
+
 static void test_programs(void) {
     char *argv[] = {"a", "1", "+", "b", "+", "+", "nosuch", "+", "c", "x", "y", "+"};
     start_programs(12, argv, 7);
@@ -937,5 +1140,6 @@ static void teardown(void) {
 }
 
 TEST_MAIN(setup, test_open_and_damage, test_two_screens_and_keys, test_closing, test_lending,
-          test_pointer, test_sizes, test_keys_to, test_focus_loss, test_programs,
-          teardown)
+          test_pointer, test_sizes, test_keys_to, test_focus_loss, one_buffer,
+          test_pointer, test_sizes, test_keys_to, test_focus_loss, test_lending, test_flips,
+          test_programs, teardown)

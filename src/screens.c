@@ -16,6 +16,17 @@
  * canvas sends them to KoraCLI's console, and a key may then bring that
  * screen to front.
  *
+ * The display has two buffers, and screens never draws a picture into the one
+ * shown: it copies what changed into the other and flips, which shows it from
+ * the next frame on (display_flip). A program whose picture comes before the
+ * display shows the last one waits for its reply until then, so it draws a
+ * picture a frame at most, and its pixels are read only while it waits: never
+ * half drawn. Only a screen brought to front (Meta+M, or the one before it
+ * closed) is copied as it is, whatever its program is doing: one that was
+ * drawing may show half a picture until its next one. Each buffer has its own
+ * list of what it lacks, as what changed has to reach both. On a display with
+ * one buffer, screens draws into it.
+ *
  * screens keeps the mouse pointer: it draws it over the front screen, hides
  * it while keys are typed and shows it again when the mouse moves or a
  * button changes. The front screen's program gets the mouse's events with
@@ -84,18 +95,17 @@ static int end_bit;          /* set when a screen's program ends */
 static int input_bit;        /* set when a key event is queued for us */
 static int holding;          /* the display and the keyboard are ours */
 static int meta_m_held;      /* an M swallowed as Meta+M: swallow its key up */
+static int frame_bit;        /* set at every frame while `watching` */
+static int watching;
 static int lent_to;          /* the pid the display and the keyboard are lent to */
 static int reclaim_failed;   /* taking them back failed, and was reported */
 
 static int programs[MAX_PROGRAMS];  /* the children still running */
 static int program_count;
 
-/* The pointer: its hot spot on the display, whether it is shown, and where
- * it is drawn (when it is). The pixels under it are the front screen's, so
- * hiding it is copying them again. */
+/* The pointer: its hot spot on the display, and whether it is shown. */
 static int pointer_x, pointer_y;
 static int pointer_shown;
-static int pointer_drawn, drawn_x, drawn_y;
 static unsigned char pointer_buttons;
 
 #define POINTER_WIDTH 12
@@ -124,6 +134,33 @@ static const char pointer_shape[POINTER_HEIGHT][POINTER_WIDTH + 1] = {
     "      X..X  ",
     "       XX   ",
 };
+
+/* A rectangle of the display. */
+struct rect {
+    int x, y, width, height;
+};
+
+/* The display's buffers (one or two), the pictures of the front screen that
+ * the display shows in turn. */
+#define STALE_MAX 8
+struct buffer {
+    unsigned *pixels;
+    /* What changed on the front screen and is not in this buffer yet. */
+    struct rect stale[STALE_MAX];
+    int stale_count;
+    /* The pointer, where it is drawn (when it is), and the pixels under it. */
+    int pointer_drawn, drawn_x, drawn_y;
+    unsigned under[POINTER_HEIGHT][POINTER_WIDTH];
+};
+static struct buffer buffers[2];
+static int buffer_count;
+static int showing;     /* the buffer the display shows, from the next frame on when `flipping` */
+static int flipping;    /* the other one may still be on the display */
+
+/* Requests replied to once what they changed is copied. */
+#define MAX_WAITING (2 * MAX_SCREENS)
+static void *waiting[MAX_WAITING];
+static int waiting_count;
 
 /* --- The display --------------------------------------------------------------- */
 
@@ -166,29 +203,10 @@ static void map_columns(const struct screen *screen) {
     columns_for = screen;
 }
 
-/* Show a rectangle of the display, clipped to it: the front screen where
- * its view is, scaled, black on the bands. Over the pointer too. */
-static void show(int x, int y, int width, int height) {
-    if (front == NULL || !holding) {
-        return;
-    }
-    if (x < 0) {
-        width += x;
-        x = 0;
-    }
-    if (y < 0) {
-        height += y;
-        y = 0;
-    }
-    if (width > (int)display.width - x) {
-        width = (int)display.width - x;
-    }
-    if (height > (int)display.height - y) {
-        height = (int)display.height - y;
-    }
-    if (width <= 0 || height <= 0) {
-        return;
-    }
+/* Copy a rectangle of the display into a buffer: the front screen where its
+ * view is, scaled, black on the bands. */
+static void show(struct buffer *b, const struct rect *r) {
+    int x = r->x, y = r->y, width = r->width, height = r->height;
     const struct screen *s = front;
     if (columns_for != s) {
         map_columns(s);
@@ -196,7 +214,7 @@ static void show(int x, int y, int width, int height) {
     int left = x > s->view_x ? x : s->view_x;  /* the part of each row on the view */
     int right = x + width < s->view_x + s->view_width ? x + width : s->view_x + s->view_width;
     for (int row = y; row < y + height; row++) {
-        unsigned *to = (unsigned *)((char *)display.addr + (unsigned long)row * display.pitch);
+        unsigned *to = (unsigned *)((char *)b->pixels + (unsigned long)row * display.pitch);
         int on_view = row >= s->view_y && row < s->view_y + s->view_height && left < right;
         int col = x;
         if (on_view) {
@@ -271,71 +289,221 @@ static void on_screen(const struct screen *s, int x, int y, int *sx, int *sy) {
     *sy = cy >= (long)s->height ? (int)s->height - 1 : (int)cy;
 }
 
-static void clear_display(void) {
-    for (unsigned row = 0; row < display.height; row++) {
-        unsigned *to = (unsigned *)((char *)display.addr + (unsigned long)row * display.pitch);
-        for (unsigned x = 0; x < display.width; x++) {
-            to[x] = BLACK;
-        }
-    }
-    pointer_drawn = 0;
-}
-
-/* Draw the pointer over the front screen, if it is shown. */
-static void draw_pointer(void) {
-    if (!pointer_shown || front == NULL || !holding) {
+/* Draw the pointer into a buffer, if it is shown, keeping what is under it. */
+static void draw_pointer(struct buffer *b) {
+    if (!pointer_shown || b->pointer_drawn) {
         return;
     }
     for (int row = 0; row < POINTER_HEIGHT && pointer_y + row < (int)display.height; row++) {
-        unsigned *to = (unsigned *)((char *)display.addr +
+        unsigned *to = (unsigned *)((char *)b->pixels +
                                     (unsigned long)(pointer_y + row) * display.pitch);
         for (int col = 0; col < POINTER_WIDTH && pointer_x + col < (int)display.width; col++) {
             char c = pointer_shape[row][col];
             if (c != ' ') {
+                b->under[row][col] = to[pointer_x + col];
                 to[pointer_x + col] = c == 'X' ? POINTER_EDGE : POINTER_FILL;
             }
         }
     }
-    pointer_drawn = 1;
-    drawn_x = pointer_x;
-    drawn_y = pointer_y;
+    b->pointer_drawn = 1;
+    b->drawn_x = pointer_x;
+    b->drawn_y = pointer_y;
 }
 
-/* Show the front screen where the pointer was drawn. */
-static void erase_pointer(void) {
-    if (pointer_drawn) {
-        pointer_drawn = 0;
-        show(drawn_x, drawn_y, POINTER_WIDTH, POINTER_HEIGHT);
-    }
-}
-
-/* Copy a rectangle of the front screen to the display, scaled, the
- * pointer kept over it. */
-static void copy_rect(int x, int y, int width, int height) {
-    int vx, vy, vw, vh;
-    view_of(front, x, y, width, height, &vx, &vy, &vw, &vh);
-    if (vw <= 0 || vh <= 0) {
+/* Put back what was under the pointer. */
+static void erase_pointer(struct buffer *b) {
+    if (!b->pointer_drawn) {
         return;
     }
-    show(vx, vy, vw, vh);
-    if (pointer_drawn && vx < drawn_x + POINTER_WIDTH && drawn_x < vx + vw &&
-        vy < drawn_y + POINTER_HEIGHT && drawn_y < vy + vh) {
-        draw_pointer();
+    b->pointer_drawn = 0;
+    for (int row = 0; row < POINTER_HEIGHT && b->drawn_y + row < (int)display.height; row++) {
+        unsigned *to = (unsigned *)((char *)b->pixels +
+                                    (unsigned long)(b->drawn_y + row) * display.pitch);
+        for (int col = 0; col < POINTER_WIDTH && b->drawn_x + col < (int)display.width; col++) {
+            if (pointer_shape[row][col] != ' ') {
+                to[b->drawn_x + col] = b->under[row][col];
+            }
+        }
     }
+}
+
+/* Whether a buffer has the pointer where it is now, or none if it is hidden. */
+static int pointer_right(const struct buffer *b) {
+    return pointer_shown ? b->pointer_drawn && b->drawn_x == pointer_x && b->drawn_y == pointer_y
+                         : !b->pointer_drawn;
+}
+
+static int inside(const struct rect *in, const struct rect *r) {
+    return in->x >= r->x && in->y >= r->y && in->x + in->width <= r->x + r->width &&
+           in->y + in->height <= r->y + r->height;
+}
+
+/* The smallest rectangle around both. */
+static struct rect around(const struct rect *a, const struct rect *b) {
+    int left = a->x < b->x ? a->x : b->x, top = a->y < b->y ? a->y : b->y;
+    int right = a->x + a->width > b->x + b->width ? a->x + a->width : b->x + b->width;
+    int bottom = a->y + a->height > b->y + b->height ? a->y + a->height : b->y + b->height;
+    return (struct rect){left, top, right - left, bottom - top};
+}
+
+static long area(const struct rect *r) {
+    return (long)r->width * r->height;
+}
+
+/* A buffer lacks one more rectangle: with no room in its list, the one that
+ * grows least by it takes it in. */
+static void add_stale(struct buffer *b, const struct rect *r) {
+    int kept = 0;
+    for (int i = 0; i < b->stale_count; i++) {
+        if (inside(r, &b->stale[i])) {
+            return;
+        }
+        if (!inside(&b->stale[i], r)) {
+            b->stale[kept++] = b->stale[i];
+        }
+    }
+    b->stale_count = kept;
+    if (kept < STALE_MAX) {
+        b->stale[b->stale_count++] = *r;
+        return;
+    }
+    int best = 0;
+    long least = 0;
+    for (int i = 0; i < kept; i++) {
+        struct rect both = around(&b->stale[i], r);
+        long growth = area(&both) - area(&b->stale[i]);
+        if (i == 0 || growth < least) {
+            best = i;
+            least = growth;
+        }
+    }
+    b->stale[best] = around(&b->stale[best], r);
+}
+
+/* Copy what a buffer lacks into it, the pointer over it. The pointer already
+ * there stays, untouched, when it is right and nothing changes under it. */
+static void paint(struct buffer *b) {
+    int again = !pointer_right(b);
+    for (int i = 0; i < b->stale_count; i++) {
+        const struct rect *r = &b->stale[i];
+        again |= b->pointer_drawn && r->x < b->drawn_x + POINTER_WIDTH &&
+                 b->drawn_x < r->x + r->width && r->y < b->drawn_y + POINTER_HEIGHT &&
+                 b->drawn_y < r->y + r->height;
+    }
+    if (again) {
+        erase_pointer(b);
+    }
+    for (int i = 0; i < b->stale_count; i++) {
+        show(b, &b->stale[i]);
+    }
+    b->stale_count = 0;
+    draw_pointer(b);
+}
+
+/* Have a signal at every frame, or none any more: whether there is one. */
+static int watch_frames(int on) {
+    if (on && !watching) {
+        sig_set(0, SIG_MASK(frame_bit));  /* none from before */
+        watching = display_frames(frame_bit) == 0;
+    } else if (!on && watching) {
+        display_frames(-1);
+        watching = 0;
+    }
+    return watching;
+}
+
+/* Whether the buffer not shown has left the display. If not, the next frame's
+ * signal comes, to ask again; with no signal to be had it waits here. */
+static int flip_done(void) {
+    while (flipping) {
+        /* Watched before asked: the frame may begin in between. */
+        int signal = watch_frames(1);
+        struct display_state state;
+        if (display_state(&state) != 0 || !state.pending) {
+            flipping = 0;
+        } else if (signal) {
+            return 0;
+        } else {
+            msleep(1);
+        }
+    }
+    return 1;
+}
+
+/* What the requests waiting changed is copied (or there is nowhere to). */
+static void answer_waiting(void) {
+    for (int i = 0; i < waiting_count; i++) {
+        port_reply(waiting[i]);
+    }
+    waiting_count = 0;
+}
+
+/* Bring the display up to date, as far as it can be now: what changed is
+ * copied into the buffer not shown, once it has left the display, and that
+ * one is shown. The pointer alone is moved on the buffer shown, as a frame
+ * begins (`frame`: one has just begun), before the display gets to it: that
+ * reads no pixels of a program that may be drawing. The rest is done at the
+ * next frame: its signal is asked for while there is any. */
+static void update(int frame) {
+    if (!holding || front == NULL) {
+        return;
+    }
+    struct buffer *on = &buffers[showing];
+    if (on->stale_count > 0) {
+        if (buffer_count == 1) {
+            paint(on);
+        } else if (!flip_done()) {
+            return;
+        } else {
+            paint(&buffers[showing ^ 1]);
+            if (display_flip() >= 0) {
+                showing ^= 1;
+                flipping = 1;
+            } else {
+                paint(on);  /* refused: at least it is seen */
+            }
+        }
+        answer_waiting();
+    } else if (!pointer_right(on)) {
+        if (buffer_count == 2 && !(frame && flip_done()) && watch_frames(1)) {
+            return;
+        }
+        erase_pointer(on);
+        draw_pointer(on);
+    }
+    watch_frames(0);
+}
+
+/* A rectangle of the display, clipped to it, shows something else now. */
+static void changed(struct rect r) {
+    if (r.width <= 0 || r.height <= 0 || !holding) {
+        return;
+    }
+    for (int i = 0; i < buffer_count; i++) {
+        add_stale(&buffers[i], &r);
+    }
+}
+
+/* A rectangle of the front screen has changed. */
+static void damaged(int x, int y, int width, int height) {
+    struct rect r;
+    view_of(front, x, y, width, height, &r.x, &r.y, &r.width, &r.height);
+    changed(r);
+    update(0);
 }
 
 /* The pointer starts hidden, in the middle of the display. */
 static void pointer_init(void) {
     pointer_x = (int)display.width / 2;
     pointer_y = (int)display.height / 2;
-    pointer_shown = pointer_drawn = 0;
+    pointer_shown = 0;
     pointer_buttons = 0;
 }
 
 /* Show all of the front screen, its bands and the pointer. */
 static void show_front(void) {
-    show(0, 0, (int)display.width, (int)display.height);
-    draw_pointer();
+    changed((struct rect){0, 0, (int)display.width, (int)display.height});
+    update(0);
 }
 
 static struct screen *key_screen(void) {
@@ -371,6 +539,23 @@ static void to_front(struct screen *screen) {
     printf("screens: screen %d in front (%s)\n", screen->id, screen->title);
 }
 
+/* The display is ours: its buffers, holding nothing of the front screen yet.
+ * The console's buffer may still be about to be shown. */
+static void take_buffers(void) {
+    struct display_state state;
+    memset(buffers, 0, sizeof(buffers));
+    buffers[0].pixels = (unsigned *)display.addr;
+    buffer_count = 1;
+    showing = flipping = 0;
+    if (display_state(&state) == 0 && state.buffers[1] != 0) {
+        buffers[0].pixels = (unsigned *)state.buffers[0];
+        buffers[1].pixels = (unsigned *)state.buffers[1];
+        buffer_count = 2;
+        showing = (int)(state.shown & 1);
+        flipping = state.pending != 0;
+    }
+}
+
 /* Take the display and the keyboard from the console (the first screen
  * opens), or give them back (the last one closed: the console redraws). */
 static int hold(int on) {
@@ -383,12 +568,13 @@ static int hold(int on) {
             fb_claim(0);
             return -1;
         }
-        clear_display();
+        take_buffers();
     } else {
         input_claim(-1);
         fb_claim(0);
         meta_m_held = 0;
-        pointer_drawn = 0;  /* the console draws over it */
+        watch_frames(0);
+        answer_waiting();  /* nothing is copied now: the console draws */
     }
     holding = on;
     focus_changed(previous);
@@ -581,8 +767,24 @@ static void close_ended(void) {
 
 /* --- Requests ------------------------------------------------------------------ */
 
-/* Carry out one program's request; `sender` is its pid. */
-static void serve(struct screen_request *request, int sender) {
+/* Keep a request until what it changed is copied. With no room for it, its
+ * program goes on at once: its picture may be seen half drawn for a frame. */
+static void reply_later(void *message) {
+    if (waiting_count == MAX_WAITING) {
+        port_reply(message);
+    } else {
+        waiting[waiting_count++] = message;
+    }
+}
+
+/* Whether the front screen's pixels are still to be copied. */
+static int to_copy(void) {
+    return holding && front != NULL && buffers[showing].stale_count > 0;
+}
+
+/* Carry out one program's request; `sender` is its pid. Returns whether its
+ * reply is to wait until the front screen is copied (reply_later). */
+static int serve(struct screen_request *request, int sender) {
     request->result = -1;
     if (request->op == SCREEN_OPEN) {
         struct screen *screen = open_screen(sender, request);
@@ -590,39 +792,39 @@ static void serve(struct screen_request *request, int sender) {
         request->id = screen != NULL ? screen->id : 0;
         request->pid = getpid();
         request->result = screen != NULL ? 0 : -1;
-        return;
+        return screen != NULL && to_copy();  /* then it draws */
     }
     if (request->op == SCREEN_LEND) {
         request->result = lend(sender);
-        return;
+        return 0;
     }
     if (request->op == SCREEN_RETURN) {
         if (sender == lent_to) {
             lend_ends("returned");
             request->result = 0;
         }
-        return;
+        return 0;
     }
     struct screen *screen = request->screen;
     if (index_of(screen) < 0 || screen->owner != sender) {
-        return;  /* not a screen of its own */
+        return 0;  /* not a screen of its own */
     }
     switch (request->op) {
     case SCREEN_DAMAGE:
         if (screen == front) {
-            copy_rect(request->x, request->y, request->width, request->height);
+            damaged(request->x, request->y, request->width, request->height);
         }
         request->result = 0;
-        break;
+        return screen == front && to_copy();
     case SCREEN_FRONT:
         if (screen != front) {
             to_front(screen);
         }
         request->result = 0;
-        break;
+        return to_copy();
     case SCREEN_RESIZE:
         request->result = resize_screen(screen, request);
-        break;
+        return request->result == 0 && screen == front && to_copy();
     case SCREEN_KEYS: {
         struct screen *to = NULL;
         for (int i = 0; i < screen_count && request->id != 0; i++) {
@@ -648,6 +850,7 @@ static void serve(struct screen_request *request, int sender) {
     default:
         break;
     }
+    return 0;
 }
 
 /* --- Keys ---------------------------------------------------------------------- */
@@ -764,11 +967,10 @@ static void mouse(const struct input_event *event) {
         return;  /* against the edge: nothing happened */
     }
     if (moved || (clicked && !pointer_shown)) {
-        erase_pointer();
         pointer_x = x;
         pointer_y = y;
         pointer_shown = 1;
-        draw_pointer();
+        update(0);
     }
     pointer_buttons = event->buttons;
     if (front != NULL) {
@@ -786,8 +988,8 @@ static void mouse(const struct input_event *event) {
 static void typed(const struct input_event *event) {
     if (event->type == INPUT_EVENT_KEY_DOWN && (event->keycode < KEY_LEFT_CTRL ||
                                                event->keycode > KEY_RIGHT_GUI)) {
-        erase_pointer();
         pointer_shown = 0;
+        update(0);
     }
 }
 
@@ -862,8 +1064,9 @@ int main(int argc, char **argv) {
     int port_bit = sig_alloc(-1), child_bit = sig_alloc(-1);
     input_bit = sig_alloc(-1);
     end_bit = sig_alloc(-1);
+    frame_bit = sig_alloc(-1);
     if (port < 0 || reply_port < 0 || port_bit < 0 || input_bit < 0 || child_bit < 0 ||
-        end_bit < 0 || port_signal(port, port_bit) != 0 || port_signal(reply_port, port_bit) != 0) {
+        end_bit < 0 || frame_bit < 0 || port_signal(port, port_bit) != 0 || port_signal(reply_port, port_bit) != 0) {
         fputs("screens: no port\n", stderr);
         return 1;
     }
@@ -874,17 +1077,23 @@ int main(int argc, char **argv) {
     start_programs(argc - 1, argv + 1, child_bit);
 
     unsigned all = SIG_MASK(port_bit) | SIG_MASK(input_bit) | SIG_MASK(child_bit) |
-                   SIG_MASK(end_bit);
+                   SIG_MASK(end_bit) | SIG_MASK(frame_bit);
     while (screen_count > 0 || program_count > 0 || lent_to != 0) {
         unsigned got = sig_wait(all);
+        if (got & SIG_MASK(frame_bit)) {
+            update(1);  /* first: the display has just begun a frame */
+        }
         struct port_message message;
         while (port_get(reply_port, &message) == 1) {
             batch_back(message.msg);  /* replied, or returned by a program that ended */
         }
         while (port_get(port, &message) == 1) {
             if (message.kind == PORT_MESSAGE) {
-                serve(message.msg, message.sender);
-                port_reply(message.msg);
+                if (serve(message.msg, message.sender)) {
+                    reply_later(message.msg);
+                } else {
+                    port_reply(message.msg);
+                }
             }
         }
         struct input_event events[INPUT_READ_MAX];
