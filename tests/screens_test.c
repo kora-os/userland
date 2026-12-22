@@ -8,7 +8,8 @@
 // ended, screens closed by their programs or by their ends, lending, the
 // pointer (drawn over the front screen, hidden while typing, moves merged,
 // mouse events in the screen's pixels), screens of their own sizes scaled to
-// the display, and how it starts its programs.
+// the display, indexed screens and their palettes, and how it starts its
+// programs.
 
 #include "test.h"
 
@@ -860,6 +861,123 @@ static void test_sizes(void) {
     CHECK(screen_count == 0 && !fb_held && columns_for == NULL, "closed");
 }
 
+// Indexed screens: a byte a pixel through the screen's palette, both in the
+// program's memory; a new palette shows at once, without the program drawing.
+static unsigned char index_set[2][WIDTH * HEIGHT + 8 * HEIGHT];
+static unsigned test_palette[PALETTE_SIZE];
+
+// The display holds the indexed front screen scaled into its view, through
+// its palette, the rest black, the padding untouched.
+static int display_indexed(const struct screen *s, int vx, int vy, int vw, int vh) {
+    for (int y = 0; y < HEIGHT; y++) {
+        for (int x = 0; x < STRIDE; x++) {
+            unsigned want = UNTOUCHED;
+            if (x < WIDTH) {
+                int in = x >= vx && x < vx + vw && y >= vy && y < vy + vh;
+                want = in ? s->palette[s->indexes[(y - vy) * (int)s->height / vh * (int)s->pitch +
+                                                  (x - vx) * (int)s->width / vw]]
+                          : BLACK;
+            }
+            if (shown(x, y) != want) {
+                test_printf("at %d,%d: %08x, not %08x\n", x, y, shown(x, y), want);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static struct screen_request open_indexed(int pid, unsigned char *indexes, int width, int height,
+                                          unsigned pitch, const unsigned *palette) {
+    struct screen_request request = {.op = SCREEN_OPEN, .title = "indexed", .indexes = indexes,
+                                     .palette = palette, .width = width, .height = height,
+                                     .pitch = pitch, .port = EVENT_PORT(pid)};
+    serve(&request, pid);
+    return request;
+}
+
+static void test_indexed(void) {
+    reset_display();
+    pointer_init();
+    for (int i = 0; i < PALETTE_SIZE; i++) {
+        test_palette[i] = 0x00A00000u | (unsigned)i;
+    }
+    unsigned char *small = index_set[0];
+    for (int y = 0; y < 12; y++) {
+        for (int x = 0; x < 16; x++) {
+            small[y * 16 + x] = (unsigned char)(y * 16 + x);
+        }
+    }
+    unsigned *pixels = pixel_sets[pixel_sets_used++ % MAX_PIXEL_SETS];
+    struct screen_request both = {.op = SCREEN_OPEN, .title = "both", .pixels = pixels,
+                                  .indexes = small, .palette = test_palette, .width = 16,
+                                  .height = 12, .pitch = 16, .port = EVENT_PORT(70)};
+    serve(&both, 70);
+    struct screen_request no_palette = open_indexed(70, small, 16, 12, 16, NULL);
+    struct screen_request short_rows = open_indexed(70, small, 16, 12, 15, test_palette);
+    CHECK(both.result == -1 && no_palette.result == -1 && short_rows.result == -1 &&
+              screen_count == 0,
+          "pixels and indexes both, indexes with no palette, or rows shorter than the width: "
+          "refused");
+
+    struct screen_request open = open_indexed(70, small, 16, 12, 16, test_palette);
+    struct screen *a = open.screen;
+    CHECK(open.result == 0 && a->indexes == small && a->pixels == NULL &&
+              a->view_width == WIDTH && a->view_height == HEIGHT &&
+              display_indexed(a, 0, 0, WIDTH, HEIGHT) && shown(4, 0) == (0x00A00000u | 1) &&
+              shown(63, 47) == (0x00A00000u | 191),
+          "an indexed 16x12 screen: each pixel its palette's colour, a 4x4 block");
+
+    catch_up(a, 70);
+    test_palette[1] = RED;
+    test_palette[191] = BLUE;
+    struct screen_request r = ask(SCREEN_PALETTE, a, 70);
+    CHECK(r.result == 0 && shown(4, 0) == RED && shown(7, 3) == RED && shown(63, 47) == BLUE &&
+              display_indexed(a, 0, 0, WIDTH, HEIGHT),
+          "a new palette shows at once, the program drawing nothing");
+    r = ask(SCREEN_PALETTE, a, 71);
+    CHECK(r.result == -1, "not another program's screen");
+
+    // Unscaled, with rows longer than the width.
+    unsigned char *full = index_set[1];
+    for (int y = 0; y < HEIGHT; y++) {
+        for (int x = 0; x < WIDTH + 8; x++) {
+            full[y * (WIDTH + 8) + x] = (unsigned char)(x < WIDTH ? x + y : 255);
+        }
+    }
+    struct screen_request grown = {.op = SCREEN_RESIZE, .screen = a, .indexes = full,
+                                   .width = WIDTH, .height = HEIGHT, .pitch = WIDTH + 8};
+    serve(&grown, 70);
+    CHECK(grown.result == 0 && a->indexes == full && a->palette == test_palette &&
+              unscaled(a) && display_indexed(a, 0, 0, WIDTH, HEIGHT),
+          "resized to the display's size: pixel for pixel, its palette kept");
+    catch_up(a, 70);
+    full[2 * (WIDTH + 8) + 5] = 1;  // RED
+    damage(a, 70, 5, 2, 1, 1, 0);
+    CHECK(shown(5, 2) == RED && display_indexed(a, 0, 0, WIDTH, HEIGHT), "damage, unscaled");
+
+    struct screen_request to_32 = resize_to(a, 70, pixels, 16, 12);
+    CHECK(to_32.result == -1 && a->indexes == full, "an indexed screen stays indexed");
+
+    // A palette changed behind another screen shows when it comes to front.
+    struct screen *b = open_for(71, "full");
+    fill(b, 0, 0, WIDTH, HEIGHT, BLUE);
+    damage(b, 71, 0, 0, WIDTH, HEIGHT, 0);
+    r = ask(SCREEN_PALETTE, b, 71);
+    CHECK(r.result == -1 && display_is(b), "a 32-bit screen has no palette");
+    test_palette[1] = 0x0000FF00u;
+    r = ask(SCREEN_PALETTE, a, 70);
+    CHECK(r.result == 0 && display_is(b), "a palette behind the front screen: not shown yet");
+    struct input_event meta_m = key(INPUT_EVENT_KEY_DOWN, KEY_M, INPUT_MOD_LEFT_GUI);
+    route(&meta_m);
+    CHECK(front == a && shown(5, 2) == 0x0000FF00u && display_indexed(a, 0, 0, WIDTH, HEIGHT),
+          "Meta+M: with its new palette");
+
+    ask(SCREEN_CLOSE, a, 70);
+    ask(SCREEN_CLOSE, b, 71);
+    CHECK(screen_count == 0 && !fb_held, "closed");
+}
+
 static struct screen_request keys_to(struct screen *screen, int sender, int id, int flags) {
     struct screen_request r = {.op = SCREEN_KEYS, .screen = screen, .id = id, .flags = flags};
     serve(&r, sender);
@@ -1140,6 +1258,7 @@ static void teardown(void) {
 }
 
 TEST_MAIN(setup, test_open_and_damage, test_two_screens_and_keys, test_closing, test_lending,
-          test_pointer, test_sizes, test_keys_to, test_focus_loss, one_buffer,
-          test_pointer, test_sizes, test_keys_to, test_focus_loss, test_lending, test_flips,
+          test_pointer, test_sizes, test_indexed, test_keys_to, test_focus_loss, one_buffer,
+          test_pointer, test_sizes, test_indexed, test_keys_to, test_focus_loss, test_lending,
+          test_flips,
           test_programs, teardown)
