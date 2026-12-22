@@ -11,6 +11,12 @@
  * the display shows whole pictures only, so red, or a bar broken across its
  * height, is not seen, but for a moment when Meta+M brings the screen to front
  * in the middle of a picture.
+ *
+ *   gfxdemo palette [SECONDS]
+ *
+ * draws diagonal bands once on an indexed screen of 320x200 (VGA's mode 13h)
+ * and then turns its palette at every frame, until Escape or for that long:
+ * the bands move, the program drawing nothing more (screen_palette).
  */
 #include "libk/koraos.h"
 #include "libscreen/screen.h"
@@ -107,9 +113,81 @@ static int bars(int seconds) {
     return 0;
 }
 
+#define PALETTE_WIDTH 320
+#define PALETTE_HEIGHT 200
+#define HUES 255
+
+/* The colour of hue i on a wheel of HUES, red to yellow, green, cyan, blue,
+ * magenta and back. (Colour 0 stays VGA's black.) */
+static unsigned hue(unsigned i) {
+    unsigned h = i % HUES * 6 * 256 / HUES;  /* 6 sides of 256 steps */
+    unsigned up = h % 256, down = 255 - up;
+    switch (h / 256) {
+    case 0: return 0x00ff0000u | up << 8;    /* red to yellow */
+    case 1: return down << 16 | 0x0000ff00u; /* to green */
+    case 2: return 0x0000ff00u | up;         /* to cyan */
+    case 3: return down << 8 | 0x000000ffu;  /* to blue */
+    case 4: return up << 16 | 0x000000ffu;   /* to magenta */
+    default: return 0x00ff0000u | down;      /* back to red */
+    }
+}
+
+static int palette_demo(int seconds) {
+    screen_t *screen = screen_open_indexed("gfxdemo palette", PALETTE_WIDTH, PALETTE_HEIGHT);
+    if (screen == NULL) {
+        fputs("gfxdemo: the palette needs the screen manager\n", stderr);
+        return 1;
+    }
+    if (screen_frames(screen, 1) != 0) {
+        fputs("gfxdemo: no signal for the palette\n", stderr);
+        screen_close(screen);
+        return 1;
+    }
+    /* Diagonal bands of colours 1 to 255, a black frame of colour 0. */
+    for (unsigned y = 0; y < screen->height; y++) {
+        unsigned char *row = screen->indexes + (size_t)y * screen->pitch;
+        for (unsigned x = 0; x < screen->width; x++) {
+            int edge = x < 4 || y < 4 || x >= screen->width - 4 || y >= screen->height - 4;
+            row[x] = edge ? 0 : (unsigned char)(1 + (x + y) / 2 % HUES);
+        }
+    }
+    unsigned colours[HUES];
+    for (unsigned i = 0; i < HUES; i++) {
+        colours[i] = hue(i);
+    }
+    screen_palette(screen, 1, HUES, colours);  /* the whole screen shows, its picture too */
+    printf("gfxdemo: palette on screen %d, Escape closes it\n", screen->id);
+    fflush(stdout);
+    unsigned long palettes = 0, first = frame_now(), start = uptime_us();
+    int done = 0;
+    while (!done) {
+        unsigned got = sig_wait(screen_signal(screen) | screen_frame_signal(screen));
+        struct input_event event;
+        while (screen_event(screen, &event)) {
+            done |= event.type == INPUT_EVENT_KEY_DOWN && event.keycode == KEY_ESCAPE;
+        }
+        done |= screen_gone(screen);
+        done |= seconds > 0 && uptime_us() - start >= (unsigned long)seconds * 1000000;
+        if (!done && (got & screen_frame_signal(screen))) {
+            palettes++;
+            for (unsigned i = 0; i < HUES; i++) {
+                colours[i] = hue(i + palettes * 2);
+            }
+            screen_palette(screen, 1, HUES, colours);
+        }
+    }
+    unsigned long frames = frame_now() - first;
+    screen_close(screen);
+    printf("gfxdemo: 1 picture, %lu palettes in %lu frames\n", palettes, frames);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "bars") == 0) {
         return bars(argc > 2 ? atoi(argv[2]) : 0);
+    }
+    if (argc > 1 && strcmp(argv[1], "palette") == 0) {
+        return palette_demo(argc > 2 ? atoi(argv[2]) : 0);
     }
     unsigned int fill = (argc > 1) ? color_from_name(argv[1]) : 0;
 

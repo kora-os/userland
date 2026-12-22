@@ -81,12 +81,31 @@ static struct screen_request *last_request;
 // gfxdemo's bars: frame signals until Enter (Escape) comes.
 static int frames_watched, frames_left, pictures_red;
 static unsigned long frame_count;
+// gfxdemo's palette: an indexed screen and the palettes it sends.
+static const unsigned char *screen_indexes;
+static const unsigned *screen_palette_colours;
+static unsigned indexed_width, indexed_height, palettes_sent, first_hue_seen, hue_moved;
+static int bands_drawn, resized_indexed;
 
 static void serve_screen(struct screen_request *r) {
     last_request = r;
     r->result = 0;
     switch (r->op) {
     case SCREEN_OPEN:
+        if (r->indexes != NULL) {
+            CHECK(r->pixels == NULL && r->palette != NULL && r->pitch >= (unsigned)r->width,
+                  "an indexed screen brings indexes and a palette, no pixels");
+            screen_indexes = r->indexes;
+            screen_palette_colours = r->palette;
+            indexed_width = (unsigned)r->width;
+            indexed_height = (unsigned)r->height;
+            screen_pitch = r->pitch;
+            event_port = r->port;
+            r->screen = &the_screen;
+            r->id = 2;
+            r->pid = MANAGER_PID;
+            break;
+        }
         CHECK(r->width == FB_WIDTH && r->height == FB_HEIGHT && r->pixels != NULL &&
                   r->pitch >= FB_WIDTH * 4,
               "the program brings pixels of its own, as large as the display");
@@ -104,6 +123,24 @@ static void serve_screen(struct screen_request *r) {
             memcpy(framebuffer + y * FB_STRIDE + r->x,
                    (const char *)screen_pixels + (size_t)y * screen_pitch + (size_t)r->x * 4,
                    (size_t)r->width * 4);
+        }
+        break;
+    case SCREEN_RESIZE:
+        resized_indexed = r->indexes != NULL && r->pixels == NULL &&
+                          r->pitch == (unsigned)r->width;
+        screen_indexes = r->indexes;
+        break;
+    case SCREEN_PALETTE:
+        if (palettes_sent++ == 0) {
+            // Drawn before the first palette: diagonal bands in a black frame.
+            const unsigned char *at = screen_indexes;
+            unsigned pitch = screen_pitch;
+            bands_drawn = indexed_width == 320 && indexed_height == 200 && at[0] == 0 && at[3 * pitch + 100] == 0 && at[10 * pitch + 10] == 11 &&
+                          at[9 * pitch + 11] == 11 && at[10 * pitch + 12] == 12 &&
+                          at[100 * pitch + 200] == 151 && at[199 * pitch + 319] == 0;
+            first_hue_seen = screen_palette_colours[1];
+        } else {
+            hue_moved |= screen_palette_colours[1] != first_hue_seen;
         }
         break;
     case SCREEN_CLOSE:
@@ -254,6 +291,10 @@ static void reset(void) {
     next_bit = SCREEN_BIT;
     frames_watched = frames_left = pictures_red = 0;
     frame_count = 100;
+    screen_indexes = NULL;
+    screen_palette_colours = NULL;
+    indexed_width = indexed_height = palettes_sent = first_hue_seen = hue_moved = 0;
+    bands_drawn = resized_indexed = 0;
 }
 
 // main returns here instead of going through exit(), so stdout is flushed by
@@ -344,6 +385,59 @@ static void test_gfxdemo(void) {
     CHECK(RUN(gfxdemo, "gfxdemo", "bars") == 1 &&
               printed("", "gfxdemo: the bars need the screen manager\n"),
           "the bars need a screen");
+
+    // Its palette: one picture on an indexed screen, a new palette a frame.
+    reset();
+    manager_runs = have_framebuffer = 1;
+    frames_left = 3;
+    enter.events[0].keycode = KEY_ESCAPE;
+    CHECK(RUN(gfxdemo, "gfxdemo", "palette") == 0 &&
+              printed("gfxdemo: palette on screen 2, Escape closes it\n"
+                      "gfxdemo: 1 picture, 3 palettes in 3 frames\n", ""),
+          "three frames, three palettes, then Escape");
+    CHECK(indexed_width == 320 && indexed_height == 200 && !screen_damaged && screen_closed &&
+              palettes_sent == 4 && hue_moved && first_hue_seen == 0x00ff0000u && bands_drawn,
+          "a 320x200 indexed screen, its picture shown with its first palette, never damaged");
+    enter.events[0].keycode = KEY_ENTER;
+    reset();
+    CHECK(RUN(gfxdemo, "gfxdemo", "palette") == 1 &&
+              printed("", "gfxdemo: the palette needs the screen manager\n"),
+          "the palette needs a screen");
+}
+
+// libscreen's side of an indexed screen, as gfxdemo uses it: VGA's palette
+// to begin with, colours changed in range only, a resize that stays indexed.
+static void test_indexed_screen(void) {
+    reset();
+    manager_runs = 1;
+    screen_t *s = screen_open_indexed("indexed", 64, 40);
+    CHECK(s != NULL && s->pixels == NULL && s->indexes != NULL && s->pitch == 64 &&
+              s->palette[0] == 0 && s->palette[15] == 0x00ffffffu &&
+              s->palette[1] == 0x000000aau && s->indexes[64 * 40 - 1] == 0,
+          "64x40, a byte a pixel, all 0, with VGA's palette");
+    unsigned colours[8] = {0x00123456u, 0x00abcdefu};
+    CHECK(screen_palette(s, 250, 7, colours) == -1 && screen_palette(s, 257, 0, colours) == -1 &&
+              palettes_sent == 0,
+          "colours past the palette's 256 are refused, nothing sent");
+    CHECK(screen_palette(s, 255, 1, colours) == 0 && s->palette[255] == 0x00123456u &&
+              palettes_sent == 1,
+          "the last colour changed and the manager told");
+    CHECK(screen_palette(s, 0, 2, colours + 1) == 0 && s->palette[0] == 0x00abcdefu &&
+              s->palette[1] == 0 && screen_palette(s, 1, 255, s->palette) == 0 &&
+              s->palette[1] == 0x00abcdefu && s->palette[16] == 0x00ffffffu &&
+              s->palette[255] == 0,
+          "colours from anywhere, the palette itself too, shifted by one");
+    CHECK(screen_resize(s, 32, 20) == 0 && resized_indexed && s->indexes == screen_indexes &&
+              s->pixels == NULL && s->pitch == 32 && s->palette[1] == 0x00abcdefu,
+          "resized: new indexes, the palette kept");
+    screen_close(s);
+    reset();
+    manager_runs = 1;
+    s = screen_open_size("32-bit", 16, 8);
+    CHECK(s != NULL && s->indexes == NULL && s->palette == NULL &&
+              screen_palette(s, 0, 1, colours) == -1,
+          "a 32-bit screen has no palette");
+    screen_close(s);
 }
 
 static int termdemo_run(int argc, char **argv) {
@@ -513,4 +607,4 @@ static void test_pindemo(void) {
           "a worker prints nothing and exits with the core it ran on");
 }
 
-TEST_MAIN(test_gfxdemo, test_termdemo, test_jobdemo, test_pindemo)
+TEST_MAIN(test_gfxdemo, test_indexed_screen, test_termdemo, test_jobdemo, test_pindemo)

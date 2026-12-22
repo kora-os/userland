@@ -39,6 +39,9 @@ beside `kernel`, `koracli` and the emulators). The kernel's handbook
   `SCREEN_RESIZE`): the manager scales the front one to the display (aspect
   kept, centred between black bands, a whole factor when it fits twice), and
   gives mouse positions in the screen's pixels (`tests/screens_test.c`).
+  An indexed screen brings `indexes` and a `palette` instead of `pixels`;
+  the manager looks each byte up as it copies it (`show()`), and
+  `SCREEN_PALETTE` copies the whole screen again when it is in front.
 - `newcon` opens a console on a screen of its own (the kernel's
   `user/libscreen/console.c`); `condemo` draws libconsole's consoles in
   windows; `display` shows the display's size and the monitor's EDID and
