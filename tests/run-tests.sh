@@ -79,9 +79,9 @@ run_test() {
 }
 
 run_test tools
-run_test demos libk/job.c libscreen/screen.c
-run_test condemo libconsole/term.c libconsole/term_render.c libconsole/font.c libscreen/screen.c
-run_test screens libscreen/screen.c
+run_test demos libk/job.c libscreen/screen.c libscreen/palette.c
+run_test condemo libconsole/term.c libconsole/term_render.c libconsole/font.c libscreen/screen.c libscreen/palette.c
+run_test screens libscreen/screen.c libscreen/palette.c
 run_test cp
 run_test tone
 run_test display libscreen/edid.c

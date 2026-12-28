@@ -14,7 +14,10 @@
  * to front; a newly opened screen comes to front by itself. A screen's keys
  * may go to another screen's program instead (SCREEN_KEYS), as KoraCLI's
  * canvas sends them to KoraCLI's console, and a key may then bring that
- * screen to front.
+ * screen to front. An indexed screen's pixels are colour numbers, a byte
+ * each, which screens looks up in the screen's palette (the program's memory
+ * too) as it copies them; a new palette (SCREEN_PALETTE) copies the whole
+ * screen again.
  *
  * The display has two buffers, and screens never draws a picture into the one
  * shown: it copies what changed into the other and flips, which shows it from
@@ -60,6 +63,8 @@ struct screen {
     unsigned width, height;
     unsigned pitch;         /* bytes a row */
     const unsigned *pixels; /* the program's memory: only read */
+    const unsigned char *indexes;  /* or an indexed screen's, a byte a pixel */
+    const unsigned *palette;       /* and the colours they show */
     /* Where it shows on the display, scaled (fit()): the rest is bands. */
     int view_x, view_y, view_width, view_height;
     char title[SCREEN_TITLE_MAX];
@@ -220,17 +225,33 @@ static void show(struct buffer *b, const struct rect *r) {
         if (on_view) {
             unsigned long from_row =
                 (unsigned long)(row - s->view_y) * s->height / (unsigned long)s->view_height;
-            const unsigned *from =
-                (const unsigned *)((const char *)s->pixels + from_row * s->pitch);
             for (; col < left; col++) {
                 to[col] = BLACK;
             }
-            if (unscaled(s)) {
-                memcpy(to + left, from + (left - s->view_x), (size_t)(right - left) * 4);
+            if (s->indexes != NULL) {  /* each byte through the palette */
+                const unsigned char *from = s->indexes + from_row * s->pitch;
+                const unsigned *palette = s->palette;
+                if (unscaled(s)) {
+                    from += left - s->view_x;
+                    for (int c = left; c < right; c++) {
+                        to[c] = palette[*from++];
+                    }
+                } else {
+                    const unsigned *map = columns + (left - s->view_x);
+                    for (int c = left; c < right; c++) {
+                        to[c] = palette[from[*map++]];
+                    }
+                }
             } else {
-                const unsigned *map = columns + (left - s->view_x);
-                for (int c = left; c < right; c++) {
-                    to[c] = from[*map++];
+                const unsigned *from =
+                    (const unsigned *)((const char *)s->pixels + from_row * s->pitch);
+                if (unscaled(s)) {
+                    memcpy(to + left, from + (left - s->view_x), (size_t)(right - left) * 4);
+                } else {
+                    const unsigned *map = columns + (left - s->view_x);
+                    for (int c = left; c < right; c++) {
+                        to[c] = from[*map++];
+                    }
                 }
             }
             col = right;
@@ -605,19 +626,21 @@ static void unwatch(int owner) {
     sig_on_end(owner, -1);
 }
 
-/* Whether a request's pixels make a screen: a size in range, and rows
- * as long as its width. */
+/* Whether a request's pixels make a screen: 32-bit pixels or indexes (not
+ * both), a size in range, and rows as long as its width. */
 static int pixels_ok(const struct screen_request *request) {
-    return request->pixels != NULL && request->width >= SCREEN_MIN_SIZE &&
+    int indexed = request->indexes != NULL;
+    return (request->pixels != NULL) != indexed && request->width >= SCREEN_MIN_SIZE &&
            request->width <= SCREEN_MAX_WIDTH && request->height >= SCREEN_MIN_SIZE &&
            request->height <= SCREEN_MAX_HEIGHT &&
-           request->pitch >= (unsigned)request->width * 4 && request->pitch % 4 == 0;
+           (indexed ? request->pitch >= (unsigned)request->width
+                    : request->pitch >= (unsigned)request->width * 4 && request->pitch % 4 == 0);
 }
 
 static struct screen *open_screen(int owner, const struct screen_request *request) {
     /* Watch its program, which may have ended since it asked. */
     if (screen_count == MAX_SCREENS || lent_to != 0 || !pixels_ok(request) ||
-        request->port <= 0 || sig_on_end(owner, end_bit) != 0) {
+        (request->indexes != NULL && request->palette == NULL) || request->port <= 0 || sig_on_end(owner, end_bit) != 0) {
         return NULL;
     }
     if (!holding && hold(1) != 0) {
@@ -640,11 +663,13 @@ static struct screen *open_screen(int owner, const struct screen_request *reques
     screen->height = (unsigned)request->height;
     screen->pitch = request->pitch;
     screen->pixels = request->pixels;
+    screen->indexes = request->indexes;
+    screen->palette = request->indexes != NULL ? request->palette : NULL;
     fit(screen);
     snprintf(screen->title, sizeof(screen->title), "%s", request->title != NULL ? request->title : "");
     screens[screen_count++] = screen;
-    printf("screens: screen %d open for %s (pid %d), %ux%u\n", screen->id, screen->title, owner,
-           screen->width, screen->height);
+    printf("screens: screen %d open for %s (pid %d), %ux%u%s\n", screen->id, screen->title,
+           owner, screen->width, screen->height, screen->indexes != NULL ? ", indexed" : "");
     to_front(screen);
     return screen;
 }
@@ -652,13 +677,15 @@ static struct screen *open_screen(int owner, const struct screen_request *reques
 /* The screen's new pixels and size, from its program. The old ones are no
  * longer read once this returns. */
 static int resize_screen(struct screen *screen, const struct screen_request *request) {
-    if (!pixels_ok(request)) {
+    /* Of the same kind: an indexed screen stays one, with its palette. */
+    if (!pixels_ok(request) || (request->indexes != NULL) != (screen->indexes != NULL)) {
         return -1;
     }
     screen->width = (unsigned)request->width;
     screen->height = (unsigned)request->height;
     screen->pitch = request->pitch;
     screen->pixels = request->pixels;
+    screen->indexes = request->indexes;
     fit(screen);
     if (columns_for == screen) {
         columns_for = NULL;
@@ -825,6 +852,15 @@ static int serve(struct screen_request *request, int sender) {
     case SCREEN_RESIZE:
         request->result = resize_screen(screen, request);
         return request->result == 0 && screen == front && to_copy();
+    case SCREEN_PALETTE:
+        if (screen->indexes == NULL) {
+            break;
+        }
+        if (screen == front) {  /* else it is copied with it when it comes to front */
+            damaged(0, 0, (int)screen->width, (int)screen->height);
+        }
+        request->result = 0;
+        return screen == front && to_copy();
     case SCREEN_KEYS: {
         struct screen *to = NULL;
         for (int i = 0; i < screen_count && request->id != 0; i++) {
