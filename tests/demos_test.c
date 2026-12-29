@@ -72,6 +72,7 @@ static int reap_codes[MAX_CHILDREN];   // and its exit code
 #define FRAME_BIT 10
 static int manager_runs, screen_damaged, screen_closed, events_replied, next_port;
 static int next_bit = SCREEN_BIT;
+static int screen_bit = SCREEN_BIT;  // the last screen's, which its port sets
 static int event_port, events_waiting, manager_ended, manager_ended_later;
 static int the_screen;  // the manager's name for it
 static const unsigned *screen_pixels;
@@ -86,6 +87,30 @@ static const unsigned char *screen_indexes;
 static const unsigned *screen_palette_colours;
 static unsigned indexed_width, indexed_height, palettes_sent, first_hue_seen, hue_moved;
 static int bands_drawn, resized_indexed;
+// gfxdemo's modes: the keys to type, one a wait ('E' is Escape), the shapes
+// asked for and what the first picture has.
+static const char *mode_keys;
+static char shapes[64];
+static int screens_open, most_open, mode_picture;
+
+// VGA's 320x200: a frame, a circle round in pixels of 5:6, its colours below.
+static int vga_picture(void) {
+    const unsigned char *at = screen_indexes;
+    unsigned pitch = screen_pitch;
+    unsigned char ink = at[0];
+    unsigned left = 1, top = 1;
+    while (left < 160 && at[66 * pitch + left] != ink) {
+        left++;
+    }
+    while (top < 66 && at[top * pitch + 160] != ink) {
+        top++;
+    }
+    long across = (160 - (long)left) * 5, up = (66 - (long)top) * 6;
+    return screen_palette_colours[ink] == 0x00ffffffu && at[199 * pitch + 319] == ink &&
+           across > 300 && across - up < 12 && up - across < 12 && at[134 * pitch + 1] == 0 &&
+           at[134 * pitch + 318] == 31 && at[198 * pitch + 1] == 224 &&
+           at[198 * pitch + 318] == 255;
+}
 
 static void serve_screen(struct screen_request *r) {
     last_request = r;
@@ -104,6 +129,8 @@ static void serve_screen(struct screen_request *r) {
             r->screen = &the_screen;
             r->id = 2;
             r->pid = MANAGER_PID;
+            screens_open++;
+            most_open = screens_open > most_open ? screens_open : most_open;
             break;
         }
         CHECK(r->width == FB_WIDTH && r->height == FB_HEIGHT && r->pixels != NULL &&
@@ -116,7 +143,19 @@ static void serve_screen(struct screen_request *r) {
         r->id = 2;
         r->pid = MANAGER_PID;
         break;
+    case SCREEN_SHAPE:
+        snprintf(shapes + strlen(shapes), sizeof(shapes) - strlen(shapes), "%d:%d ", r->width,
+                 r->height);
+        break;
     case SCREEN_DAMAGE:
+        if (screen_indexes != NULL) {
+            screen_damaged = r->x == 0 && r->y == 0 && r->width == (int)indexed_width &&
+                             r->height == (int)indexed_height;
+            if (indexed_width == 320 && indexed_height == 200) {
+                mode_picture = vga_picture();
+            }
+            break;
+        }
         pictures_red += screen_pixels[0] == 0x00ff0000u;
         screen_damaged = r->x == 0 && r->y == 0 && r->width == FB_WIDTH && r->height == FB_HEIGHT;
         for (int y = r->y; y < r->y + r->height; y++) {
@@ -145,6 +184,7 @@ static void serve_screen(struct screen_request *r) {
         break;
     case SCREEN_CLOSE:
         screen_closed = 1;
+        screens_open--;
         break;
     default:
         r->result = -1;
@@ -168,7 +208,9 @@ static long kernel(long number, long a0, long a1, long a2, long a3) {
         return 0;
     case SYS_PORT_DELETE:
     case SYS_SIG_FREE:
+        return 0;
     case SYS_PORT_SIGNAL:
+        screen_bit = (int)a1;
         return 0;
     case SYS_SIG_ON_END:  // watching the manager
         CHECK(a0 == MANAGER_PID, "the program watches the manager");
@@ -192,7 +234,7 @@ static long kernel(long number, long a0, long a1, long a2, long a3) {
         events_replied += (void *)a0 == &enter;
         return 0;
     case SYS_SIG_WAIT:
-        CHECK(a0 == (SIG_MASK(SCREEN_BIT) | (frames_watched ? SIG_MASK(FRAME_BIT) : 0)),
+        CHECK(a0 == (SIG_MASK(screen_bit) | (frames_watched ? SIG_MASK(FRAME_BIT) : 0)),
               "it waits for its screen's keys, and the frames it watches");
         if (frames_watched && frames_left > 0) {
             frames_left--;
@@ -203,8 +245,13 @@ static long kernel(long number, long a0, long a1, long a2, long a3) {
             manager_ended = 1;  // its end sets the screen's signal, with no keys
         } else {
             events_waiting = 1;
+            if (mode_keys != NULL && *mode_keys != '\0') {
+                char key = *mode_keys++;
+                enter.events[0].keycode = key == 'E' ? KEY_ESCAPE : KEY_ENTER;
+                enter.events[0].codepoint = key == 'E' ? 0 : (unsigned char)key;
+            }
         }
-        return SIG_MASK(SCREEN_BIT);
+        return SIG_MASK(screen_bit);
     case SYS_FB_INFO: {
         if (!have_framebuffer) {
             return -1;
@@ -288,13 +335,16 @@ static void reset(void) {
     manager_runs = screen_damaged = screen_closed = events_replied = 0;
     next_port = MANAGER_PORT;
     event_port = events_waiting = manager_ended = manager_ended_later = 0;
-    next_bit = SCREEN_BIT;
+    next_bit = screen_bit = SCREEN_BIT;
     frames_watched = frames_left = pictures_red = 0;
     frame_count = 100;
     screen_indexes = NULL;
     screen_palette_colours = NULL;
     indexed_width = indexed_height = palettes_sent = first_hue_seen = hue_moved = 0;
     bands_drawn = resized_indexed = 0;
+    mode_keys = NULL;
+    shapes[0] = '\0';
+    screens_open = most_open = mode_picture = 0;
 }
 
 // main returns here instead of going through exit(), so stdout is flushed by
@@ -403,6 +453,40 @@ static void test_gfxdemo(void) {
     CHECK(RUN(gfxdemo, "gfxdemo", "palette") == 1 &&
               printed("", "gfxdemo: the palette needs the screen manager\n"),
           "the palette needs a screen");
+
+    // The modes, from one of them on: square pixels and back, the next one
+    // open before the last one closes.
+    reset();
+    manager_runs = have_framebuffer = 1;
+    mode_keys = "xss E";
+    CHECK(RUN(gfxdemo, "gfxdemo", "modes", "VGA") == 0 &&
+              printed("gfxdemo: vga on screen 2: VGA, mode 13h, 320x200 in 256 colours, "
+                      "pixels 5:6\n"
+                      "gfxdemo: vga with square pixels\n"
+                      "gfxdemo: vga with its own pixels\n"
+                      "gfxdemo: vga-x on screen 2: VGA, mode X, 320x240 in 256 colours, "
+                      "pixels 1:1\n", ""),
+          "from VGA's 13h: S twice, Space, Escape; other keys do nothing");
+    CHECK(strcmp(shapes, "5:6 1:1 5:6 1:1 ") == 0 && mode_picture && screen_damaged &&
+              most_open == 2 && screens_open == 0,
+          "the shapes asked for (%s), the picture, every screen closed", shapes);
+    reset();
+    manager_runs = have_framebuffer = 1;
+    mode_keys = "               E";  // 15: round to the first
+    CHECK(RUN(gfxdemo, "gfxdemo", "modes") == 0 && indexed_width == 320 &&
+              indexed_height == 200 && strlen(shapes) > 60 - 4 && screens_open == 0,
+          "all of them, and the first again");
+    enter.events[0].keycode = KEY_ENTER;
+    enter.events[0].codepoint = 0;
+    reset();
+    CHECK(RUN(gfxdemo, "gfxdemo", "modes", "hercules") == 1 &&
+              printed("", "gfxdemo: no mode hercules; there are cga cga-hi ega ega-hi vga vga-x "
+                          "vga-hi amiga amiga-hi c64 c64-multi spectrum bbc0 bbc1 bbc2\n"),
+          "a name that is no mode's: the names there are");
+    reset();
+    CHECK(RUN(gfxdemo, "gfxdemo", "modes") == 1 &&
+              printed("", "gfxdemo: the modes need the screen manager\n"),
+          "the modes need a screen");
 }
 
 // libscreen's side of an indexed screen, as gfxdemo uses it: VGA's palette

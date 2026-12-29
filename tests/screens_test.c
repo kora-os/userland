@@ -8,8 +8,8 @@
 // ended, screens closed by their programs or by their ends, lending, the
 // pointer (drawn over the front screen, hidden while typing, moves merged,
 // mouse events in the screen's pixels), screens of their own sizes scaled to
-// the display, indexed screens and their palettes, and how it starts its
-// programs.
+// the display, or with pixels that are not square, indexed screens and their
+// palettes, and how it starts its programs.
 
 #include "test.h"
 
@@ -978,6 +978,101 @@ static void test_indexed(void) {
     CHECK(screen_count == 0 && !fb_held, "closed");
 }
 
+// Pixels that are not square: whole blocks of the display's when some have
+// their shape, else as large as fits.
+static int view_is(const struct screen *s, int width, int height) {
+    if (s->view_width != width || s->view_height != height ||
+        s->view_x != ((int)display.width - width) / 2 ||
+        s->view_y != ((int)display.height - height) / 2) {
+        test_printf("shown %dx%d at %d,%d, not %dx%d\n", s->view_width, s->view_height, s->view_x,
+                    s->view_y, width, height);
+        return 0;
+    }
+    return 1;
+}
+
+static struct screen_request shape(struct screen *screen, int sender, int width, int height) {
+    struct screen_request request = {.op = SCREEN_SHAPE, .screen = screen, .width = width,
+                                     .height = height};
+    serve(&request, sender);
+    return request;
+}
+
+static void test_shapes(void) {
+    reset_display();
+    pointer_init();
+    unsigned *small = pixel_sets[pixel_sets_used++ % MAX_PIXEL_SETS];
+    pattern(small, 16, 12);
+    struct screen_request open = {.op = SCREEN_OPEN, .title = "shaped", .pixels = small,
+                                  .width = 16, .height = 12, .pitch = 16 * 4,
+                                  .port = EVENT_PORT(80)};
+    serve(&open, 80);
+    struct screen *a = open.screen;
+    CHECK(view_is(a, 64, 48), "square at first");
+    struct screen_request r = shape(a, 80, 1, 2);
+    CHECK(r.result == 0 && view_is(a, 32, 48) && display_scaled(a, 16, 0, 32, 48) &&
+              shown(16, 0) == small[0] && shown(17, 3) == small[0] && shown(18, 0) == small[1] &&
+              shown(16, 4) == small[16],
+          "pixels twice as tall as wide: blocks of 2x4, shown at once");
+    struct input_event got[8];
+    pointer_x = pointer_y = 0;
+    struct input_event e = moved_by(20, 9, 0);
+    route(&e);
+    CHECK(received(80, got, 8) == 1 && is_mouse(&got[0], 2, 2, 0, 0), "the mouse in its pixels");
+    route(&(struct input_event){.type = INPUT_EVENT_KEY_DOWN, .keycode = KEY_A});
+    received(80, got, 8);
+    r = shape(a, 80, 2, 1);
+    CHECK(r.result == 0 && display_scaled(a, 0, 12, 64, 24), "twice as wide as tall: 4x2");
+    unsigned *wide = pixel_sets[pixel_sets_used++ % MAX_PIXEL_SETS];
+    pattern(wide, 32, 20);
+    r = resize_to(a, 80, wide, 32, 20);
+    CHECK(r.result == 0 && display_scaled(a, 0, 14, 64, 20), "resized: its pixels' shape kept");
+    r = shape(a, 80, 5, 6);
+    CHECK(r.result == 0 && display_scaled(a, 0, 0, 64, 48),
+          "no blocks have the shape of 5:6 here: as large as fits, 4:3");
+    struct screen_request zero = shape(a, 80, 0, 1), large = shape(a, 80, 1, SCREEN_MAX_SHAPE + 1);
+    struct screen_request other = shape(a, 81, 1, 1);
+    CHECK(zero.result == -1 && large.result == -1 && other.result == -1 && a->pixel_width == 5,
+          "shapes out of range, or another program's request, are refused");
+    ask(SCREEN_CLOSE, a, 80);
+    CHECK(screen_count == 0 && !fb_held, "closed");
+
+    // The modes' sizes on real displays (nothing is drawn: fit() alone).
+    static const struct {
+        unsigned dw, dh, w, h, pw, ph;
+        int vw, vh;
+    } fits[] = {
+        {1024, 768, 320, 200, 5, 6, 1024, 768},    // a 4:3 display filled
+        {1024, 768, 320, 200, 1, 1, 960, 600},     // square: three times
+        {1824, 984, 320, 200, 5, 6, 1312, 984},    // no blocks near 5:6
+        {1920, 1080, 320, 200, 5, 6, 1280, 1000},  // 4x5
+        {1920, 1200, 320, 200, 5, 6, 1600, 1200},  // 5x6, exact
+        {1920, 1080, 640, 200, 5, 12, 1280, 1000}, // 2x5
+        {1920, 1080, 640, 350, 35, 48, 1440, 1080},
+        {1824, 984, 160, 200, 2, 1, 1280, 800},    // 8x4
+        {1824, 984, 160, 256, 2, 1, 960, 768},     // 6x3
+        {1824, 984, 640, 256, 1, 2, 1230, 984},    // 1x2 is too small
+        {1920, 1080, 640, 256, 1, 2, 1280, 1024},  // 2x4
+        {1024, 768, 640, 256, 1, 2, 960, 768},     // two thirds: too small
+        {1920, 1080, 640, 480, 1, 1, 1280, 960},
+        {1024, 768, 640, 480, 1, 1, 1024, 768},
+        {1024, 768, 4096, 8, 1, 64, 1024, 128},    // wider than the display
+        {1024, 768, 8, 8, 64, 1, 1024, 16},
+        {1024, 768, 8, 8, 1, 64, 8, 544},          // 1x68
+    };
+    struct fb_info was = display;
+    for (size_t i = 0; i < sizeof(fits) / sizeof(fits[0]); i++) {
+        display.width = fits[i].dw;
+        display.height = fits[i].dh;
+        struct screen s = {.width = fits[i].w, .height = fits[i].h, .pixel_width = fits[i].pw,
+                           .pixel_height = fits[i].ph};
+        fit(&s);
+        CHECK(view_is(&s, fits[i].vw, fits[i].vh), "%ux%u of %u:%u on %ux%u", fits[i].w,
+              fits[i].h, fits[i].pw, fits[i].ph, fits[i].dw, fits[i].dh);
+    }
+    display = was;
+}
+
 static struct screen_request keys_to(struct screen *screen, int sender, int id, int flags) {
     struct screen_request r = {.op = SCREEN_KEYS, .screen = screen, .id = id, .flags = flags};
     serve(&r, sender);
@@ -1258,7 +1353,6 @@ static void teardown(void) {
 }
 
 TEST_MAIN(setup, test_open_and_damage, test_two_screens_and_keys, test_closing, test_lending,
-          test_pointer, test_sizes, test_indexed, test_keys_to, test_focus_loss, one_buffer,
-          test_pointer, test_sizes, test_indexed, test_keys_to, test_focus_loss, test_lending,
-          test_flips,
-          test_programs, teardown)
+          test_pointer, test_sizes, test_indexed, test_shapes, test_keys_to, test_focus_loss,
+          one_buffer, test_pointer, test_sizes, test_indexed, test_shapes, test_keys_to,
+          test_focus_loss, test_lending, test_flips, test_programs, teardown)

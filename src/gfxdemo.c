@@ -17,8 +17,18 @@
  * draws diagonal bands once on an indexed screen of 320x200 (VGA's mode 13h)
  * and then turns its palette at every frame, until Escape or for that long:
  * the bands move, the program drawing nothing more (screen_palette).
+ *
+ *   gfxdemo modes [NAME]
+ *
+ * shows the home computers' and PCs' modes (libscreen/modes.h), one after
+ * another from NAME's or the first: each with its name, a frame at its edges,
+ * all its colours, and a circle, which is round when the pixels have their
+ * shape. Space goes on to the next, S makes the pixels square and back,
+ * Escape ends.
  */
+#include "libconsole/font.h"
 #include "libk/koraos.h"
+#include "libscreen/modes.h"
 #include "libscreen/screen.h"
 
 static unsigned int color_from_name(const char *name) {
@@ -182,12 +192,146 @@ static int palette_demo(int seconds) {
     return 0;
 }
 
+/* Text in the console's 8x8 font, clipped to the screen. */
+static void mode_text(screen_t *screen, unsigned x, unsigned y, const char *text,
+                      unsigned char ink) {
+    for (; *text != '\0'; text++, x += 8) {
+        for (unsigned i = 0; i < 64; i++) {
+            unsigned px = x + i % 8, py = y + i / 8;
+            if (px < screen->width && py < screen->height &&
+                term_font_pixel(&term_font_builtin, (unsigned char)*text, i % 8, i / 8)) {
+                screen->indexes[py * screen->pitch + px] = ink;
+            }
+        }
+    }
+}
+
+/* The brightest of a mode's colours, to draw in. */
+static unsigned char brightest(const screen_t *screen, unsigned colours) {
+    unsigned best = 0, most = 0;
+    for (unsigned i = 0; i < colours; i++) {
+        unsigned c = screen->palette[i];
+        unsigned light = 3 * (c >> 16 & 0xff) + 6 * (c >> 8 & 0xff) + (c & 0xff);
+        if (light > most) {
+            most = light;
+            best = i;
+        }
+    }
+    return (unsigned char)best;
+}
+
+/* A mode's picture: its name and a circle above, its colours below, 32 a
+ * row, in a frame. */
+static void paint_mode(screen_t *screen, const struct screen_mode *mode) {
+    unsigned width = screen->width, height = screen->height;
+    unsigned char ink = brightest(screen, mode->colours);
+    unsigned columns = mode->colours < 32 ? mode->colours : 32;
+    unsigned rows = mode->colours / columns, top = height * 2 / 3;
+    /* Measured in the pixels' shape, so that it is round as they show. */
+    long pw = mode->pixel_width, ph = mode->pixel_height;
+    long across = (long)width * pw, down = (long)top * ph;
+    long radius = (across < down ? across : down) * 2 / 5, thick = 2 * (pw > ph ? pw : ph);
+    for (unsigned y = 0; y < height; y++) {
+        unsigned char *row = screen->indexes + (size_t)y * screen->pitch;
+        for (unsigned x = 0; x < width; x++) {
+            long dx = (2 * (long)x + 1 - (long)width) * pw / 2;
+            long dy = (2 * (long)y + 1 - (long)top) * ph / 2;
+            long far = dx * dx + dy * dy;
+            if (x == 0 || y == 0 || x == width - 1 || y == height - 1) {
+                row[x] = ink;
+            } else if (y >= top) {
+                row[x] = (unsigned char)((y - top) * rows / (height - top) * columns +
+                                         x * columns / width);
+            } else {
+                row[x] = far <= radius * radius && far >= (radius - thick) * (radius - thick)
+                             ? ink
+                             : 0;
+            }
+        }
+    }
+    char size[32];
+    mode_text(screen, 4, 4, mode->name, ink);
+    snprintf(size, sizeof(size), "%ux%u", width, height);
+    mode_text(screen, 4, 14, size, ink);
+    snprintf(size, sizeof(size), "%u", mode->colours);
+    mode_text(screen, 4, 24, size, ink);
+}
+
+/* Show one mode, in place of the screen `*shown` (closed once it is there),
+ * until a key: 1 for the next one, 0 to end, -1 when it cannot be shown. */
+static int show_mode(const struct screen_mode *mode, screen_t **shown) {
+    screen_t *screen = screen_open_mode(mode->title, mode, 0);
+    if (*shown != NULL) {
+        screen_close(*shown);
+    }
+    *shown = screen;
+    if (screen == NULL) {
+        fputs("gfxdemo: the modes need the screen manager\n", stderr);
+        return -1;
+    }
+    paint_mode(screen, mode);
+    screen_damage(screen, 0, 0, (int)screen->width, (int)screen->height);
+    printf("gfxdemo: %s on screen %d: %s, %ux%u in %u colours, pixels %u:%u\n", mode->name,
+           screen->id, mode->title, mode->width, mode->height, mode->colours, mode->pixel_width,
+           mode->pixel_height);
+    fflush(stdout);
+    int square = 0, next = -1;
+    while (next < 0 && !screen_gone(screen)) {
+        sig_wait(screen_signal(screen));
+        struct input_event event;
+        while (next < 0 && screen_event(screen, &event)) {
+            if (event.type != INPUT_EVENT_KEY_DOWN) {
+                continue;
+            }
+            if (event.keycode == KEY_ESCAPE) {
+                next = 0;
+            } else if (event.codepoint == ' ') {
+                next = 1;
+            } else if (event.codepoint == 's' || event.codepoint == 'S') {
+                square = !square;
+                screen_pixel_shape(screen, square ? 1 : mode->pixel_width,
+                                   square ? 1 : mode->pixel_height);
+                printf("gfxdemo: %s with %s pixels\n", mode->name, square ? "square" : "its own");
+                fflush(stdout);
+            }
+        }
+    }
+    return next;
+}
+
+static int modes_demo(const char *name) {
+    unsigned i = 0;
+    while (name != NULL && screen_mode(i) != screen_mode_named(name)) {
+        i++;  /* past the end when there is none of that name */
+    }
+    if (screen_mode(i) == NULL) {
+        fprintf(stderr, "gfxdemo: no mode %s; there are", name);
+        for (i = 0; screen_mode(i) != NULL; i++) {
+            fprintf(stderr, " %s", screen_mode(i)->name);
+        }
+        fputc('\n', stderr);
+        return 1;
+    }
+    screen_t *shown = NULL;
+    int next;
+    while ((next = show_mode(screen_mode(i), &shown)) > 0) {
+        i = screen_mode(i + 1) != NULL ? i + 1 : 0;
+    }
+    if (shown != NULL) {
+        screen_close(shown);
+    }
+    return next < 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "bars") == 0) {
         return bars(argc > 2 ? atoi(argv[2]) : 0);
     }
     if (argc > 1 && strcmp(argv[1], "palette") == 0) {
         return palette_demo(argc > 2 ? atoi(argv[2]) : 0);
+    }
+    if (argc > 1 && strcmp(argv[1], "modes") == 0) {
+        return modes_demo(argc > 2 ? argv[2] : NULL);
     }
     unsigned int fill = (argc > 1) ? color_from_name(argv[1]) : 0;
 
