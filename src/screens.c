@@ -17,7 +17,8 @@
  * screen to front. An indexed screen's pixels are colour numbers, a byte
  * each, which screens looks up in the screen's palette (the program's memory
  * too) as it copies them; a new palette (SCREEN_PALETTE) copies the whole
- * screen again.
+ * screen again. A screen's pixels may have a shape other than square
+ * (SCREEN_SHAPE), as a VGA's 320x200 had on a 4:3 monitor.
  *
  * The display has two buffers, and screens never draws a picture into the one
  * shown: it copies what changed into the other and flips, which shows it from
@@ -65,6 +66,7 @@ struct screen {
     const unsigned *pixels; /* the program's memory: only read */
     const unsigned char *indexes;  /* or an indexed screen's, a byte a pixel */
     const unsigned *palette;       /* and the colours they show */
+    unsigned pixel_width, pixel_height;  /* a pixel's shape: 1, 1 is square */
     /* Where it shows on the display, scaled (fit()): the rest is bands. */
     int view_x, view_y, view_width, view_height;
     char title[SCREEN_TITLE_MAX];
@@ -169,22 +171,57 @@ static int waiting_count;
 
 /* --- The display --------------------------------------------------------------- */
 
-/* Where a screen shows on the display: scaled by the largest whole factor
- * when that is 2 or more, otherwise to fill the display's width or height
- * (larger or smaller), its aspect kept; centred. */
+/* Whole blocks of the display's pixels, `*across` by `*down`, for a screen
+ * whose pixels are not square: the largest that have their shape, to a
+ * sixteenth, if the screen is then more than two thirds as tall as `tallest`,
+ * what it could be. 0 when there are none. */
+static int whole_blocks(const struct screen *s, unsigned long tallest, unsigned long *across,
+                        unsigned long *down) {
+    unsigned long pw = s->pixel_width, ph = s->pixel_height;
+    for (unsigned long y = display.height / s->height; y * s->height * 3 > tallest * 2;
+         y--) {
+        unsigned long x = (y * pw + ph / 2) / ph;
+        if (x * s->width > display.width) {
+            x = display.width / s->width;
+        }
+        unsigned long have = x * ph, want = y * pw;
+        unsigned long off = have > want ? have - want : want - have;
+        if (x > 0 && off * 16 <= want) {
+            *across = x;
+            *down = y;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Where a screen shows on the display, centred, its aspect (its size by its
+ * pixels' shape) kept: scaled by the largest whole factor when that is 2 or
+ * more, or by whole blocks of its pixels' shape, otherwise to fill the
+ * display's width or height (larger or smaller). */
 static void fit(struct screen *screen) {
-    unsigned long w = screen->width, h = screen->height;
+    unsigned long w = (unsigned long)screen->width * screen->pixel_width;
+    unsigned long h = (unsigned long)screen->height * screen->pixel_height;
     unsigned long dw = display.width, dh = display.height;
     unsigned long k = dw / w < dh / h ? dw / w : dh / h;
-    if (k >= 2) {
+    int square = screen->pixel_width == screen->pixel_height;
+    unsigned long fill_w, fill_h, x, y;
+    if (w * dh <= h * dw) {  /* as tall as the display */
+        fill_w = (w * dh + h / 2) / h;
+        fill_h = dh;
+    } else {                 /* as wide */
+        fill_w = dw;
+        fill_h = (h * dw + w / 2) / w;
+    }
+    if (square && k >= 2) {
         w *= k;
         h *= k;
-    } else if (w * dh <= h * dw) {  /* as tall as the display */
-        w = (w * dh + h / 2) / h;
-        h = dh;
-    } else {                        /* as wide */
-        h = (h * dw + w / 2) / w;
-        w = dw;
+    } else if (!square && whole_blocks(screen, fill_h, &x, &y)) {
+        w = x * screen->width;
+        h = y * screen->height;
+    } else {
+        w = fill_w;
+        h = fill_h;
     }
     screen->view_width = w > 0 ? (int)w : 1;
     screen->view_height = h > 0 ? (int)h : 1;
@@ -665,6 +702,7 @@ static struct screen *open_screen(int owner, const struct screen_request *reques
     screen->pixels = request->pixels;
     screen->indexes = request->indexes;
     screen->palette = request->indexes != NULL ? request->palette : NULL;
+    screen->pixel_width = screen->pixel_height = 1;
     fit(screen);
     snprintf(screen->title, sizeof(screen->title), "%s", request->title != NULL ? request->title : "");
     screens[screen_count++] = screen;
@@ -672,6 +710,19 @@ static struct screen *open_screen(int owner, const struct screen_request *reques
            owner, screen->width, screen->height, screen->indexes != NULL ? ", indexed" : "");
     to_front(screen);
     return screen;
+}
+
+/* The screen shows at a new scale: its size or its pixels' shape changed. */
+static void rescale(struct screen *screen) {
+    fit(screen);
+    if (columns_for == screen) {
+        columns_for = NULL;
+    }
+    printf("screens: screen %d (%s) is %ux%u, shown %dx%d\n", screen->id, screen->title,
+           screen->width, screen->height, screen->view_width, screen->view_height);
+    if (screen == front && holding) {
+        show_front();
+    }
 }
 
 /* The screen's new pixels and size, from its program. The old ones are no
@@ -686,15 +737,19 @@ static int resize_screen(struct screen *screen, const struct screen_request *req
     screen->pitch = request->pitch;
     screen->pixels = request->pixels;
     screen->indexes = request->indexes;
-    fit(screen);
-    if (columns_for == screen) {
-        columns_for = NULL;
+    rescale(screen);
+    return 0;
+}
+
+/* The shape of the screen's pixels, from its program. */
+static int shape_screen(struct screen *screen, const struct screen_request *request) {
+    if (request->width < 1 || request->width > SCREEN_MAX_SHAPE || request->height < 1 ||
+        request->height > SCREEN_MAX_SHAPE) {
+        return -1;
     }
-    printf("screens: screen %d (%s) is %ux%u\n", screen->id, screen->title, screen->width,
-           screen->height);
-    if (screen == front && holding) {
-        show_front();
-    }
+    screen->pixel_width = (unsigned)request->width;
+    screen->pixel_height = (unsigned)request->height;
+    rescale(screen);
     return 0;
 }
 
@@ -851,6 +906,9 @@ static int serve(struct screen_request *request, int sender) {
         return to_copy();
     case SCREEN_RESIZE:
         request->result = resize_screen(screen, request);
+        return request->result == 0 && screen == front && to_copy();
+    case SCREEN_SHAPE:
+        request->result = shape_screen(screen, request);
         return request->result == 0 && screen == front && to_copy();
     case SCREEN_PALETTE:
         if (screen->indexes == NULL) {

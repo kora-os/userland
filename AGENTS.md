@@ -42,6 +42,10 @@ beside `kernel`, `koracli` and the emulators). The kernel's handbook
   An indexed screen brings `indexes` and a `palette` instead of `pixels`;
   the manager looks each byte up as it copies it (`show()`), and
   `SCREEN_PALETTE` copies the whole screen again when it is in front.
+  `SCREEN_SHAPE` gives a screen pixels that are not square, as the PCs'
+  modes have (the kernel's `user/libscreen/modes.c`): `fit()` scales them by
+  whole blocks of nearly that shape when they fill most of the display, else
+  to fill it.
 - `newcon` opens a console on a screen of its own (the kernel's
   `user/libscreen/console.c`); `condemo` draws libconsole's consoles in
   windows; `display` shows the display's size and the monitor's EDID and
